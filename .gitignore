@@ -1,0 +1,13 @@
+# Dependencies & builds
+node_modules/
+server/node_modules/
+dist/
+server/dist/
+*.tsbuildinfo
+
+# Local environment secrets (never commit)
+.env
+.env.local
+.env.*.local
+server/.env
+server/.env.local

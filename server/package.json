@@ -1,0 +1,33 @@
+{
+  "name": "accessable-server",
+  "private": true,
+  "version": "0.1.0",
+  "description": "AccessAble backend API gateway and orchestration service.",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch-path=src --experimental-strip-types src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "lint": "tsc --noEmit",
+    "start": "node dist/index.js",
+    "test": "node --test --experimental-strip-types test/*.test.ts"
+  },
+  "dependencies": {
+    "@axe-core/playwright": "^4.14.1",
+    "@supabase/supabase-js": "^2.49.1",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "fflate": "^0.8.3",
+    "helmet": "^8.0.0",
+    "multer": "^2.5.0",
+    "playwright": "^1.65.2",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^4.17.21",
+    "@types/multer": "^1.4.12",
+    "@types/node": "^22.13.10",
+    "typescript": "~5.7.2"
+  }
+}

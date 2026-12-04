@@ -65,7 +65,7 @@ export function SignInPage() {
             <div className="flex items-center justify-between gap-2">
               <CardTitle className="text-base">Sign in to AccessAble</CardTitle>
               <Badge tone={isConfigured ? 'emerald' : 'amber'}>
-                {isConfigured ? 'Supabase Auth Ready' : 'Auth Not Configured'}
+                {isConfigured ? 'Auth Ready' : 'Auth Not Configured'}
               </Badge>
             </div>
             <CardDescription>

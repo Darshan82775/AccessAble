@@ -162,4 +162,63 @@ describe('Playwright + axe-core Scanner Integration', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('completes domcontentloaded readiness without stalling on hanging background subresources', async (t) => {
+    if (!isPlaywrightBrowserAvailable()) {
+      t.skip('No Chromium/Chrome/Edge binary available');
+      return;
+    }
+
+    const sockets = new Set<import('node:net').Socket>();
+    const server = http.createServer((req, res) => {
+      if (req.url === '/never-finishes') {
+        // Leave connection open indefinitely to simulate stalled analytics/stream
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html>
+<html lang="en">
+  <head><title>Fast Readiness</title></head>
+  <body>
+    <main>
+      <h1>Loaded Despite Hanging Background Request</h1>
+      <button type="button"></button>
+    </main>
+    <script>
+      fetch('/never-finishes').catch(() => {});
+    </script>
+  </body>
+</html>`);
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to start hanging-subresource server');
+    }
+
+    try {
+      const started = Date.now();
+      const scan = await runAccessibilityScan({
+        targetUrl: `http://127.0.0.1:${addr.port}/`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        navigationTimeoutMs: 5000,
+        overallTimeoutMs: 12000,
+      });
+      const elapsedMs = Date.now() - started;
+
+      assert.equal(scan.pageTitle, 'Fast Readiness');
+      assert.ok(scan.issues.some((i) => i.ruleId === 'button-name'));
+      assert.ok(elapsedMs < 8000, `Expected scan not to stall on hanging fetch, took ${elapsedMs}ms`);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

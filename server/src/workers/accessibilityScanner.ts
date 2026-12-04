@@ -79,9 +79,13 @@ const CONTAINER_CHROMIUM_ARGS = [
   '--disable-setuid-sandbox',
   '--disable-dev-shm-usage',
   '--disable-gpu',
+  '--disable-software-rasterizer',
   '--disable-extensions',
   '--disable-background-networking',
+  '--disable-background-timer-throttling',
+  '--disable-renderer-backgrounding',
   '--disable-default-apps',
+  '--disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints',
   '--no-first-run',
   '--mute-audio',
 ];
@@ -206,7 +210,7 @@ export function getChromiumLaunchOptions(executablePath?: string): LaunchOptions
 
   return {
     headless: true,
-    timeout: 25000,
+    timeout: serverEnv.PLAYWRIGHT_LAUNCH_TIMEOUT_MS,
     ...(executablePath ? { executablePath } : {}),
     ...(args ? { args } : {}),
   };
@@ -537,6 +541,39 @@ async function captureScreenReaderSemantics(
   };
 }
 
+function formatScanTargetForLog(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl.slice(0, 120);
+  }
+}
+
+function getRssMb(): number {
+  return Math.round(process.memoryUsage().rss / (1024 * 1024));
+}
+
+async function runStageWithTimeout<T>(
+  stageName: string,
+  timeoutMs: number,
+  task: Promise<T>,
+  abortPromise: Promise<never>,
+): Promise<T> {
+  const safeTimeout = Math.max(250, timeoutMs);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error(`Scanner stage "${stageName}" timed out after ${safeTimeout}ms.`));
+      }, safeTimeout);
+    });
+    return await Promise.race([task, abortPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function runAccessibilityScan(options: {
   targetUrl: string;
   wcagLevel: WcagTarget;
@@ -544,36 +581,204 @@ export async function runAccessibilityScan(options: {
   includeInteractionContracts?: boolean;
   viewport?: { width: number; height: number };
   timeoutMs?: number;
+  navigationTimeoutMs?: number;
   overallTimeoutMs?: number;
+  assessmentId?: string;
 }): Promise<ScanExecutionResult> {
-  const timeoutMs = options.timeoutMs ?? 25000;
+  const navigationTimeoutMs =
+    options.navigationTimeoutMs ?? options.timeoutMs ?? serverEnv.PLAYWRIGHT_NAVIGATION_TIMEOUT_MS;
+  const stepTimeoutMs = options.timeoutMs ?? Math.min(navigationTimeoutMs, 25000);
   const overallTimeoutMs =
-    options.overallTimeoutMs ?? Math.max(timeoutMs + 15000, serverEnv.PLAYWRIGHT_SCAN_TIMEOUT_MS);
+    options.overallTimeoutMs ??
+    Math.max(navigationTimeoutMs + 20000, serverEnv.PLAYWRIGHT_SCAN_TIMEOUT_MS);
+  const safeTarget = formatScanTargetForLog(options.targetUrl);
+  const logPrefix = options.assessmentId ? `[scanner:${options.assessmentId}]` : '[scanner]';
+  const lockWaitStartedAt = Date.now();
+
+  console.log(
+    `${logPrefix} queued target=${safeTarget} wcag=${options.wcagLevel} navTimeoutMs=${navigationTimeoutMs} overallTimeoutMs=${overallTimeoutMs} rssMB=${getRssMb()}`,
+  );
 
   return withAuditBrowserLock(async () => {
+    const startedAt = Date.now();
+    const lockWaitMs = startedAt - lockWaitStartedAt;
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
     let page: Page | null = null;
     let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    let timedOut = false;
+    let currentStage = 'chromium_launch';
+    let abortReject: ((err: Error) => void) | null = null;
+    const abortPromise = new Promise<never>((_resolve, reject) => {
+      abortReject = reject;
+    });
+    abortPromise.catch(() => undefined);
+
+    const remainingBudgetMs = () => Math.max(250, overallTimeoutMs - (Date.now() - startedAt));
+    const logStage = (stage: string, details = '') => {
+      const suffix = details ? ` ${details}` : '';
+      console.log(
+        `${logPrefix} stage=${stage} elapsedMs=${Date.now() - startedAt} rssMB=${getRssMb()}${suffix}`,
+      );
+    };
+
+    logStage('lock_acquired', `lockWaitMs=${lockWaitMs} target=${safeTarget}`);
 
     const executeScan = async (): Promise<ScanExecutionResult> => {
-      browser = await launchAuditBrowser();
+      const executablePath = resolveChromiumExecutablePath();
+      const launchedBrowser = await launchAuditBrowser();
+      if (timedOut) {
+        await launchedBrowser.close().catch(() => undefined);
+        throw new Error(`Accessibility scan timed out after ${overallTimeoutMs}ms for ${options.targetUrl}`);
+      }
+      browser = launchedBrowser;
       const browserVersion = browser.version();
+      let failedRequests = 0;
+
+      browser.on('disconnected', () => {
+        if (!timedOut && currentStage !== 'completed' && currentStage !== 'closing') {
+          const err = new Error(
+            `Chromium browser disconnected unexpectedly during "${currentStage}" for ${safeTarget}.`,
+          );
+          console.error(`${logPrefix} ${err.message} rssMB=${getRssMb()}`);
+          abortReject?.(err);
+        }
+      });
+
+      logStage('chromium_launched', `version="${browserVersion}" executable="${executablePath ?? 'default'}"`);
+
+      currentStage = 'context_setup';
       context = await browser.newContext({
         viewport: options.viewport ?? { width: 1440, height: 900 },
+        serviceWorkers: 'block',
       });
       page = await context.newPage();
-      page.setDefaultTimeout(timeoutMs);
+      page.setDefaultTimeout(stepTimeoutMs);
+      page.setDefaultNavigationTimeout(navigationTimeoutMs);
 
-      await page.goto(options.targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-      await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeoutMs) }).catch(() => undefined);
+      page.on('crash', () => {
+        const err = new Error(
+          `Chromium page crashed during "${currentStage}" (likely container memory exhaustion) for ${safeTarget}.`,
+        );
+        console.error(`${logPrefix} ${err.message} rssMB=${getRssMb()}`);
+        abortReject?.(err);
+      });
+      page.on('requestfailed', () => {
+        failedRequests += 1;
+      });
+
+      currentStage = 'navigation';
+      const navBudgetMs = Math.min(navigationTimeoutMs, remainingBudgetMs());
+      logStage('navigation_started', `target=${safeTarget} timeoutMs=${navBudgetMs}`);
+
+      let navResponseStatus: number | null = null;
+      try {
+        const response = await Promise.race([
+          page.goto(options.targetUrl, {
+            waitUntil: 'domcontentloaded',
+            timeout: navBudgetMs,
+          }),
+          abortPromise,
+        ]);
+        navResponseStatus = response?.status() ?? null;
+      } catch (navErr) {
+        const msg = navErr instanceof Error ? navErr.message : String(navErr);
+        if (/timeout/i.test(msg)) {
+          throw new Error(
+            `Navigation timed out after ${navBudgetMs}ms waiting for domcontentloaded at ${options.targetUrl}`,
+          );
+        }
+        if (/crashed|disconnected/i.test(msg)) {
+          throw navErr instanceof Error ? navErr : new Error(msg);
+        }
+        throw new Error(`Navigation to ${options.targetUrl} failed: ${msg.split('\n')[0]}`);
+      }
 
       const finalUrl = page.url();
-      const pageTitle = await page.title();
+      logStage(
+        'navigation_domcontentloaded',
+        `status=${navResponseStatus ?? 'none'} finalUrl=${formatScanTargetForLog(finalUrl)} failedRequests=${failedRequests}`,
+      );
 
-      const axeResults = await new AxeBuilder({ page })
-        .withTags(axeTagsForWcagLevel(options.wcagLevel))
-        .analyze();
+      currentStage = 'readiness';
+      const loadBudgetMs = Math.min(1800, remainingBudgetMs());
+      await Promise.race([
+        page.waitForLoadState('load', { timeout: loadBudgetMs }).catch(() => undefined),
+        abortPromise,
+      ]);
+
+      // Wait briefly for client-side routers / React Suspense fallbacks to finish initial hydration
+      // without blocking on long-lived analytics or polling requests like networkidle does.
+      const hydrationBudgetMs = Math.min(2500, remainingBudgetMs());
+      await Promise.race([
+        page
+          .waitForFunction(
+            () => {
+              if (document.readyState === 'loading' || !document.body) return false;
+              const text = document.body.innerText.trim();
+              const nodes = document.querySelectorAll('*').length;
+              const looksLikeLoadingShell =
+                nodes < 60 && /^(loading|initializing|please wait)\b/i.test(text);
+              if (looksLikeLoadingShell) return false;
+              return (
+                text.length > 0 ||
+                document.querySelectorAll('main, h1, h2, p, a, button, input, img, svg').length > 0
+              );
+            },
+            undefined,
+            { timeout: hydrationBudgetMs },
+          )
+          .catch(() => undefined),
+        abortPromise,
+      ]);
+
+      // Confirm DOM structure has settled across two short frames before running axe-core
+      const settleDeadline = Date.now() + Math.min(1200, remainingBudgetMs());
+      let prevNodes = await page.evaluate(() => document.querySelectorAll('*').length).catch(() => 0);
+      while (Date.now() < settleDeadline && !timedOut) {
+        await page.waitForTimeout(200);
+        const nextNodes = await page.evaluate(() => document.querySelectorAll('*').length).catch(() => prevNodes);
+        if (nextNodes === prevNodes) break;
+        prevNodes = nextNodes;
+      }
+
+      await page
+        .evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+            ),
+        )
+        .catch(() => undefined);
+
+      const pageInfo = await runStageWithTimeout(
+        'page_metadata',
+        Math.min(5000, remainingBudgetMs()),
+        page.evaluate(() => ({
+          title: document.title,
+          readyState: document.readyState,
+          domNodes: document.querySelectorAll('*').length,
+        })),
+        abortPromise,
+      );
+      const pageTitle = pageInfo.title;
+      logStage(
+        'readiness_settled',
+        `readyState=${pageInfo.readyState} domNodes=${pageInfo.domNodes} failedRequests=${failedRequests}`,
+      );
+
+      currentStage = 'axe_core';
+      const axeBudgetMs = Math.min(25000, remainingBudgetMs());
+      logStage('axe_started', `budgetMs=${axeBudgetMs}`);
+      const axeResults = await runStageWithTimeout(
+        'axe_core',
+        axeBudgetMs,
+        new AxeBuilder({ page })
+          .withTags(axeTagsForWcagLevel(options.wcagLevel))
+          .analyze(),
+        abortPromise,
+      );
+      logStage('axe_completed', `violations=${axeResults.violations.length}`);
 
       const issues: ScannedIssue[] = axeResults.violations.map((v) => {
         const severity = (v.impact ?? 'moderate') as ScannedIssue['severity'];
@@ -616,6 +821,7 @@ export async function runAccessibilityScan(options: {
         };
       });
 
+      currentStage = 'screen_reader_snapshot';
       const screenReaderSnapshot =
         options.includeScreenReaderSnapshot === false
           ? {
@@ -627,12 +833,32 @@ export async function runAccessibilityScan(options: {
               liveRegions: [],
               tree: [],
             }
-          : await captureScreenReaderSemantics(page, finalUrl);
+          : await runStageWithTimeout(
+              'screen_reader_snapshot',
+              Math.min(10000, remainingBudgetMs()),
+              captureScreenReaderSemantics(page, finalUrl),
+              abortPromise,
+            );
+      logStage(
+        'screen_reader_completed',
+        `headings=${screenReaderSnapshot.headings.length} landmarks=${screenReaderSnapshot.landmarks.length}`,
+      );
 
+      currentStage = 'interaction_contracts';
+      const contractActionTimeoutMs = Math.min(2500, stepTimeoutMs);
       const interactionContracts =
         options.includeInteractionContracts === false
           ? []
-          : await runInteractionContracts(page);
+          : await runStageWithTimeout(
+              'interaction_contracts',
+              Math.min(15000, remainingBudgetMs()),
+              runInteractionContracts(page, { actionTimeoutMs: contractActionTimeoutMs }),
+              abortPromise,
+            );
+      logStage(
+        'contracts_completed',
+        `results=${interactionContracts.map((c) => `${c.componentType}:${c.status}`).join(',')}`,
+      );
 
       for (const contract of interactionContracts) {
         if (contract.status === 'fail' && contract.failureIssue) {
@@ -670,6 +896,8 @@ export async function runAccessibilityScan(options: {
       }
 
       issues.sort((a, b) => b.priorityScore - a.priorityScore);
+      currentStage = 'completed';
+      logStage('scan_completed', `issues=${issues.length} failedRequests=${failedRequests}`);
 
       return {
         pageUrl: finalUrl,
@@ -689,18 +917,21 @@ export async function runAccessibilityScan(options: {
 
       const deadlinePromise = new Promise<never>((_resolve, reject) => {
         deadlineTimer = setTimeout(() => {
-          reject(
-            new Error(
-              `Accessibility scan timed out after ${overallTimeoutMs}ms for ${options.targetUrl}`,
-            ),
+          timedOut = true;
+          const err = new Error(
+            `Accessibility scan timed out after ${overallTimeoutMs}ms during "${currentStage}" for ${options.targetUrl}`,
           );
+          console.error(`${logPrefix} ${err.message} rssMB=${getRssMb()}`);
+          reject(err);
         }, overallTimeoutMs);
       });
 
       return await Promise.race([scanPromise, deadlinePromise]);
     } finally {
       if (deadlineTimer) clearTimeout(deadlineTimer);
+      currentStage = 'closing';
       await closeBrowserSafely(browser, context, page);
+      logStage('browser_closed');
     }
   });
 }

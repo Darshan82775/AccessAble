@@ -179,4 +179,45 @@ describe('Executable Interaction Contracts', () => {
       await removeDirSafe(tempDir);
     }
   });
+
+  it('ignores hidden controls and handles interactive buttons/forms without id attributes without timing out', async (t) => {
+    if (!isPlaywrightBrowserAvailable()) {
+      t.skip('No Chromium/Chrome/Edge binary available');
+      return;
+    }
+
+    const trickyPage = `<!doctype html>
+<html lang="en">
+  <head><title>Selector Resilience</title></head>
+  <body>
+    <main>
+      <h1>Controls Without IDs</h1>
+      <button type="button" aria-expanded="false" style="display:none">Hidden Mobile Menu</button>
+      <button type="button">Save Changes</button>
+      <form style="display:none"><input required /><button type="submit">Hidden Submit</button></form>
+      <form><input required aria-label="Email" /><input type="submit" value="Send" /></form>
+    </main>
+  </body>
+</html>`;
+
+    const browser = await launchAuditBrowser();
+    try {
+      await withHtmlServer(trickyPage, async (url) => {
+        const page = await browser.newPage();
+        page.setDefaultTimeout(15000);
+        await page.goto(url, { waitUntil: 'domcontentloaded' });
+        const started = Date.now();
+        const results = await runInteractionContracts(page, { actionTimeoutMs: 1200 });
+        const elapsedMs = Date.now() - started;
+        await page.close();
+
+        assert.ok(elapsedMs < 5000, `Expected contracts to complete rapidly, took ${elapsedMs}ms`);
+        assert.equal(results.length, 5);
+        assert.equal(results.find((r) => r.componentType === 'expandable_section')?.status, 'inconclusive');
+        assert.equal(results.find((r) => r.componentType === 'dynamic_form')?.status, 'fail');
+      });
+    } finally {
+      await browser.close();
+    }
+  });
 });

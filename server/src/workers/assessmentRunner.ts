@@ -16,6 +16,11 @@ export async function executeAssessmentJob(params: {
   const db = getSupabaseServiceClient();
   if (!db) return;
 
+  const jobStartedAt = Date.now();
+  console.log(
+    `[assessment:${params.assessmentId}] job_started target=${params.targetUrl} wcag=${params.wcagLevel} viewport=${params.viewportPreset}`,
+  );
+
   try {
     await db
       .from('assessments')
@@ -32,6 +37,7 @@ export async function executeAssessmentJob(params: {
       wcagLevel: params.wcagLevel,
       includeScreenReaderSnapshot: params.includeScreenReaderSnapshot,
       viewport,
+      assessmentId: params.assessmentId,
     });
 
     let insertedIssues: Array<{
@@ -136,8 +142,14 @@ export async function executeAssessmentJob(params: {
       summary: `Completed WCAG ${params.wcagLevel} scan of ${scanResult.pageUrl}: ${scanResult.issues.length} finding(s) recorded${insightSuffix}`,
       metadata: { assessmentId: params.assessmentId },
     });
+    console.log(
+      `[assessment:${params.assessmentId}] job_completed durationMs=${Date.now() - jobStartedAt} issues=${scanResult.issues.length}`,
+    );
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Accessibility scan failed.';
+    console.error(
+      `[assessment:${params.assessmentId}] job_failed durationMs=${Date.now() - jobStartedAt} error=${message}`,
+    );
     await db
       .from('assessments')
       .update({

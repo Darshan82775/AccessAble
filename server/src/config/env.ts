@@ -45,7 +45,9 @@ const envSchema = z.object({
   GITHUB_CALLBACK_URL: z.string().trim().optional().default(''),
   FRONTEND_APP_URL: z.string().trim().optional().default('http://localhost:5173'),
   PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: z.string().trim().optional().default(''),
-  PLAYWRIGHT_SCAN_TIMEOUT_MS: z.coerce.number().int().positive().default(45000),
+  PLAYWRIGHT_LAUNCH_TIMEOUT_MS: z.coerce.number().int().positive().default(25000),
+  PLAYWRIGHT_NAVIGATION_TIMEOUT_MS: z.coerce.number().int().positive().default(25000),
+  PLAYWRIGHT_SCAN_TIMEOUT_MS: z.coerce.number().int().positive().default(60000),
 });
 
 export const serverEnv = envSchema.parse(process.env);

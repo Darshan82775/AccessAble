@@ -1,12 +1,63 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
-    <linearGradient id="aa-grad" x1="4" y1="4" x2="32" y2="32" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#8B5CF6" />
-      <stop offset="55%" stop-color="#6366F1" />
+    <linearGradient id="aa-fav-border" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#D8B4FE" />
+      <stop offset="50%" stop-color="#8B5CF6" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+    <linearGradient id="aa-fav-letter" x1="16" y1="10" x2="50" y2="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F0ABFC" />
+      <stop offset="28%" stop-color="#C084FC" />
+      <stop offset="64%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+    <linearGradient id="aa-fav-orbit" x1="4" y1="45" x2="58" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F3E8FF" />
+      <stop offset="35%" stop-color="#A855F7" />
+      <stop offset="72%" stop-color="#6366F1" />
       <stop offset="100%" stop-color="#38BDF8" />
     </linearGradient>
+    <mask id="aa-fav-a-mask">
+      <rect width="64" height="64" fill="#FFFFFF" />
+      <!-- Carve clean separation where the front orbital arc crosses the A legs -->
+      <g transform="rotate(-24 32 34)">
+        <path d="M 4 36 C 14 44, 48 44, 59 34" stroke="#000000" stroke-width="6.5" stroke-linecap="round" fill="none" />
+      </g>
+    </mask>
   </defs>
-  <rect x="2" y="2" width="32" height="32" rx="9" fill="#0B1020" stroke="url(#aa-grad)" stroke-width="1.75" />
-  <path d="M18 8.5L10.5 26.5H13.9L15.6 22.2H20.4L22.1 26.5H25.5L18 8.5ZM16.6 19.4L18 15.6L19.4 19.4H16.6Z" fill="url(#aa-grad)" />
-  <circle cx="18" cy="10.2" r="1.4" fill="#38BDF8" />
+
+  <!-- Rounded dark app badge for maximum contrast at 16px-48px -->
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="#070A17" stroke="url(#aa-fav-border)" stroke-width="2.2" />
+
+  <!-- Back upper-right tail of orbital ring -->
+  <g transform="rotate(-24 32 34)">
+    <path
+      d="M 11.5 29 C 21 23.2, 45 23.2, 56 29.8 C 58.2 31.2, 58 33.4, 55.2 34.8 C 57.2 32.8, 56.5 30.8, 53.5 29.6 C 43.5 25.4, 21.5 25.4, 12.6 30 Z"
+      fill="url(#aa-fav-orbit)"
+      opacity="0.92"
+    />
+  </g>
+
+  <!-- Bold rounded orbital A silhouette -->
+  <path
+    mask="url(#aa-fav-a-mask)"
+    fill-rule="evenodd"
+    clip-rule="evenodd"
+    d="M 11.5 50 C 16.5 38.5, 22 24.5, 26.8 14.5 C 28.8 10.2, 35.2 10.2, 37.2 14.5 C 42 24.5, 47.5 38.5, 52.5 50 L 42 50 C 39.8 44.2, 36.4 42.2, 32 42.2 C 27.6 42.2, 24.2 44.2, 22 50 Z M 32 21.6 L 25 37.2 C 29.4 35.8, 34.6 35.8, 39 37.2 Z"
+    fill="url(#aa-fav-letter)"
+  />
+
+  <!-- Front lower crescent orbital swoosh -->
+  <g transform="rotate(-24 32 34)">
+    <path
+      d="M 5.5 31.5 C 3.5 39.5, 18.5 44.5, 36 43.2 C 49.5 42.2, 58.2 36.8, 57.8 31.2 C 56.8 35.2, 47.5 38.8, 35 39.2 C 19.5 39.7, 9.5 36.2, 9.2 31.2 C 9.1 29.6, 10.5 28.2, 12.8 27 C 8.6 28.2, 6.2 29.6, 5.5 31.5 Z"
+      fill="url(#aa-fav-orbit)"
+    />
+  </g>
+
+  <!-- Crisp 4-point center sparkle star -->
+  <path
+    d="M 32 25.2 C 32.4 29.4, 33.8 30.8, 38 31.2 C 33.8 31.6, 32.4 33, 32 37.2 C 31.6 33, 30.2 31.6, 26 31.2 C 30.2 30.8, 31.6 29.4, 32 25.2 Z"
+    fill="#FFFFFF"
+  />
 </svg>

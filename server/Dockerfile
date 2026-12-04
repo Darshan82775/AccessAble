@@ -6,9 +6,10 @@ WORKDIR /app
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
 COPY package*.json ./
+COPY scripts ./scripts
 RUN npm ci
 
-# Install Chromium and all required OS shared libraries for headless scanning
+# Ensure Playwright OS shared libraries are installed alongside Chromium
 RUN npx playwright install --with-deps chromium \
   && rm -rf /var/lib/apt/lists/*
 

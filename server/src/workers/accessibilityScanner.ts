@@ -1,4 +1,6 @@
+import './playwrightEnv.ts';
 import fs from 'node:fs';
+import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type LaunchOptions, type Page } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
 import { serverEnv } from '../config/env.ts';
@@ -7,6 +9,7 @@ import {
   runInteractionContracts,
   type InteractionContractExecutionResult,
 } from './interactionContractRunner.ts';
+import { LOCAL_PLAYWRIGHT_BROWSERS_DIR } from './playwrightEnv.ts';
 
 export type WcagTarget = '2.1-AA' | '2.2-AA' | '2.2-AAA';
 
@@ -71,23 +74,6 @@ export interface PlaywrightWorkerHealthResult {
   browserVersion?: string;
 }
 
-const KNOWN_WINDOWS_BROWSERS = [
-  'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-  'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-];
-
-const KNOWN_LINUX_BROWSERS = [
-  '/usr/bin/chromium',
-  '/usr/bin/chromium-browser',
-  '/usr/bin/google-chrome',
-  '/usr/bin/google-chrome-stable',
-];
-
-const KNOWN_DARWIN_BROWSERS = [
-  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/Applications/Chromium.app/Contents/MacOS/Chromium',
-];
-
 const CONTAINER_CHROMIUM_ARGS = [
   '--no-sandbox',
   '--disable-setuid-sandbox',
@@ -121,6 +107,59 @@ export async function withAuditBrowserLock<T>(task: () => Promise<T>): Promise<T
   }
 }
 
+function findBundledHeadlessShellInDir(browsersDir: string): string | undefined {
+  if (!browsersDir || !fs.existsSync(browsersDir)) return undefined;
+  try {
+    const entries = fs
+      .readdirSync(browsersDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith('chromium_headless_shell-'))
+      .map((d) => d.name)
+      .sort()
+      .reverse();
+
+    const subCandidates =
+      process.platform === 'win32'
+        ? [path.join('chrome-headless-shell-win64', 'chrome-headless-shell.exe')]
+        : process.platform === 'darwin'
+          ? [
+              path.join('chrome-headless-shell-mac-arm64', 'chrome-headless-shell'),
+              path.join('chrome-headless-shell-mac-x64', 'chrome-headless-shell'),
+            ]
+          : [
+              path.join('chrome-headless-shell-linux64', 'chrome-headless-shell'),
+              path.join('chrome-headless-shell-linux-arm64', 'chrome-headless-shell'),
+            ];
+
+    for (const dirName of entries) {
+      for (const rel of subCandidates) {
+        const candidate = path.join(browsersDir, dirName, rel);
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function findBrowserOnSystemPath(): string | undefined {
+  const rawPath = process.env.PATH ?? process.env.Path ?? '';
+  if (!rawPath) return undefined;
+  const binaryNames =
+    process.platform === 'win32'
+      ? ['chrome.exe', 'msedge.exe', 'chromium.exe']
+      : ['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable'];
+
+  for (const dir of rawPath.split(path.delimiter)) {
+    if (!dir) continue;
+    for (const bin of binaryNames) {
+      const candidate = path.join(dir, bin);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}
+
 export function resolveChromiumExecutablePath(): string | undefined {
   const explicit = (
     process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ??
@@ -128,26 +167,24 @@ export function resolveChromiumExecutablePath(): string | undefined {
   )?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
 
+  if (!process.env.PLAYWRIGHT_BROWSERS_PATH?.trim() && fs.existsSync(LOCAL_PLAYWRIGHT_BROWSERS_DIR)) {
+    process.env.PLAYWRIGHT_BROWSERS_PATH = LOCAL_PLAYWRIGHT_BROWSERS_DIR;
+  }
+
+  const activeBrowsersDir = process.env.PLAYWRIGHT_BROWSERS_PATH?.trim() || LOCAL_PLAYWRIGHT_BROWSERS_DIR;
+  const headlessShellPath = findBundledHeadlessShellInDir(activeBrowsersDir);
+  if (headlessShellPath) return headlessShellPath;
+
   try {
     const playwrightBundledPath = chromium.executablePath();
     if (playwrightBundledPath && fs.existsSync(playwrightBundledPath)) {
       return playwrightBundledPath;
     }
   } catch {
-    // Fallback to OS browser binaries below
+    // Fallback to browser on PATH below
   }
 
-  const osCandidates =
-    process.platform === 'win32'
-      ? KNOWN_WINDOWS_BROWSERS
-      : process.platform === 'darwin'
-        ? KNOWN_DARWIN_BROWSERS
-        : KNOWN_LINUX_BROWSERS;
-
-  for (const candidate of osCandidates) {
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return undefined;
+  return findBrowserOnSystemPath();
 }
 
 export function isPlaywrightBrowserAvailable(): boolean {
@@ -169,7 +206,7 @@ export function getChromiumLaunchOptions(executablePath?: string): LaunchOptions
 
   return {
     headless: true,
-    timeout: 15000,
+    timeout: 25000,
     ...(executablePath ? { executablePath } : {}),
     ...(args ? { args } : {}),
   };
@@ -268,8 +305,8 @@ export async function checkPlaywrightWorkerStatus(options?: {
 
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
-          reject(new Error('Playwright Chromium health launch timed out after 15000ms.'));
-        }, 15000);
+          reject(new Error('Playwright Chromium health launch timed out after 25000ms.'));
+        }, 25000);
       });
 
       const result = await Promise.race([probePromise, timeoutPromise]);

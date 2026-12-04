@@ -1,6 +1,8 @@
 # Dependencies & builds
 node_modules/
 server/node_modules/
+server/.playwright-browsers/
+.playwright-browsers/
 dist/
 server/dist/
 *.tsbuildinfo

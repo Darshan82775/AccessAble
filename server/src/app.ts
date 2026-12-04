@@ -1,7 +1,7 @@
 import cors from 'cors';
 import express from 'express';
 import helmet from 'helmet';
-import { serverEnv } from './config/env.ts';
+import { getAllowedCorsOrigins } from './config/env.ts';
 import { errorHandler } from './middleware/errorHandler.ts';
 import { assessmentsRouter } from './routes/assessments.ts';
 import { githubRouter } from './routes/github.ts';
@@ -13,19 +13,24 @@ import { repairsRouter } from './routes/repairs.ts';
 import { reportsRouter } from './routes/reports.ts';
 import { verificationRouter } from './routes/verification.ts';
 
-export function createApp() {
+export function createApp(customAllowedOrigins?: string[]) {
   const app = express();
-  const allowedOrigins = serverEnv.CORS_ORIGIN.split(',')
-    .map((o) => o.trim())
-    .filter(Boolean);
+  const allowedOrigins = customAllowedOrigins ?? getAllowedCorsOrigins();
+  const corsMiddleware = cors({
+    origin: allowedOrigins.length > 0 ? allowedOrigins : false,
+    credentials: true,
+    methods: ['GET', 'HEAD', 'PUT', 'PATCH', 'POST', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Authorization', 'Content-Type', 'Accept', 'X-Requested-With'],
+    optionsSuccessStatus: 204,
+  });
 
-  app.use(helmet());
   app.use(
-    cors({
-      origin: allowedOrigins.length > 0 ? allowedOrigins : false,
-      credentials: true,
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
     }),
   );
+  app.use(corsMiddleware);
+  app.options('*', corsMiddleware);
   app.use(
     express.json({
       limit: '2mb',

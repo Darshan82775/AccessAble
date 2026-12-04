@@ -26,7 +26,8 @@ function serviceBadgeTone(status: ServiceAvailability) {
   return 'amber' as const;
 }
 
-function serviceLabel(status: ServiceAvailability) {
+function serviceLabel(status: ServiceAvailability, gatewayBlocked = false) {
+  if (gatewayBlocked) return 'Awaiting Gateway';
   if (status === 'connected') return 'Connected';
   if (status === 'unreachable') return 'Unreachable';
   if (status === 'unauthorized') return 'Permission Denied';
@@ -38,48 +39,57 @@ export function SettingsPage() {
   const { pushToast } = useToast();
   const { preferences, updatePreferences, backendHealth, refreshBackendHealth } = useAppState();
   const { isConfigured, user, statusLabel } = useAuth();
+  const gatewayUnreachable = backendHealth.apiGateway === 'unreachable';
 
   const serviceRows: Array<{
     name: string;
     target: string;
     status: ServiceAvailability;
     diagnostic?: string;
+    gatewayDependent?: boolean;
   }> = [
     {
       name: 'Node.js + Express API Gateway',
       target: envConfig.apiBaseUrl || 'VITE_API_BASE_URL (unset)',
       status: backendHealth.apiGateway,
+      diagnostic: backendHealth.diagnostics?.apiGateway,
     },
     {
       name: 'Supabase PostgreSQL',
       target: 'Persistent projects, assessments, issues, repairs',
       status: backendHealth.supabaseDatabase,
       diagnostic: backendHealth.diagnostics?.supabaseDatabase,
+      gatewayDependent: true,
     },
     {
       name: 'Supabase Authentication',
       target: envConfig.supabaseUrl || 'VITE_SUPABASE_URL (unset)',
-      status: backendHealth.supabaseAuth,
+      status: isConfigured && user ? 'connected' : backendHealth.supabaseAuth,
+      gatewayDependent: !user,
     },
     {
       name: 'Supabase Storage',
-      target: 'Uploaded project source archives (.zip / .tar.gz)',
+      target: 'Uploaded project source archives (.zip)',
       status: backendHealth.supabaseStorage,
+      gatewayDependent: true,
     },
     {
       name: 'Playwright + axe-core Worker',
       target: 'Headless accessibility scanning & verification',
       status: backendHealth.playwrightWorker,
+      gatewayDependent: true,
     },
     {
       name: 'Gemini API (Server-side)',
       target: 'Impact explanations & candidate repair diffs',
       status: backendHealth.geminiService,
+      gatewayDependent: true,
     },
     {
       name: 'GitHub App Integration',
       target: 'Repository access & PR workflow',
       status: backendHealth.githubApp,
+      gatewayDependent: true,
     },
   ];
 
@@ -251,7 +261,9 @@ export function SettingsPage() {
                     <p className="mt-1 font-mono text-[11px] text-rose-300">{row.diagnostic}</p>
                   )}
                 </div>
-                <Badge tone={serviceBadgeTone(row.status)}>{serviceLabel(row.status)}</Badge>
+                <Badge tone={serviceBadgeTone(row.status)}>
+                  {serviceLabel(row.status, Boolean(row.gatewayDependent && gatewayUnreachable))}
+                </Badge>
               </li>
             ))}
           </ul>

@@ -11,11 +11,27 @@ function normalizeSupabaseProjectUrl(raw: string): string {
   }
 }
 
+const DEFAULT_DEV_CORS_ORIGINS =
+  'http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:5179';
+
+function normalizeCorsOrigin(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '*') return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(4000),
-  CORS_ORIGIN: z
-    .string()
-    .default('http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:5179'),
+  CORS_ORIGIN: z.string().optional().default(DEFAULT_DEV_CORS_ORIGINS),
+  CORS_ORIGINS: z.string().optional().default(''),
   SUPABASE_URL: z.string().trim().optional().default('').transform(normalizeSupabaseProjectUrl),
   SUPABASE_ANON_KEY: z.string().trim().optional().default(''),
   SUPABASE_SERVICE_ROLE_KEY: z.string().trim().optional().default(''),
@@ -31,6 +47,32 @@ const envSchema = z.object({
 });
 
 export const serverEnv = envSchema.parse(process.env);
+
+export function getAllowedCorsOrigins(envSource?: {
+  CORS_ORIGIN?: string;
+  CORS_ORIGINS?: string;
+  FRONTEND_APP_URL?: string;
+}): string[] {
+  const originSingle = envSource ? (envSource.CORS_ORIGIN ?? '') : serverEnv.CORS_ORIGIN;
+  const originsPlural = envSource ? (envSource.CORS_ORIGINS ?? '') : serverEnv.CORS_ORIGINS;
+  const frontendUrl = envSource ? (envSource.FRONTEND_APP_URL ?? '') : serverEnv.FRONTEND_APP_URL;
+
+  const allowed = new Set<string>();
+  const rawList = [
+    ...originSingle.split(','),
+    ...originsPlural.split(','),
+    frontendUrl,
+  ];
+
+  for (const entry of rawList) {
+    const normalized = normalizeCorsOrigin(entry);
+    if (normalized) {
+      allowed.add(normalized);
+    }
+  }
+
+  return [...allowed];
+}
 
 export function isSupabaseConfigured(): boolean {
   return Boolean(

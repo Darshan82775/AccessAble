@@ -17,15 +17,21 @@ export async function fetchBackendHealth(): Promise<BackendHealthStatus> {
   }
 
   const res = await apiRequest<BackendHealthStatus>('/health');
-  if (!res.ok || !res.data) {
+  if (!res.ok || !res.data || typeof res.data.apiGateway !== 'string') {
+    const gatewayDetail = res.error
+      ? [res.error.message, res.error.details].filter(Boolean).join(' — ')
+      : 'Malformed health check response from backend gateway.';
     return {
       apiGateway: 'unreachable',
-      supabaseDatabase: 'unreachable',
-      supabaseAuth: 'unreachable',
-      supabaseStorage: 'unreachable',
-      playwrightWorker: 'unreachable',
-      geminiService: 'unreachable',
-      githubApp: 'unreachable',
+      supabaseDatabase: 'not_configured',
+      supabaseAuth: 'not_configured',
+      supabaseStorage: 'not_configured',
+      playwrightWorker: 'not_configured',
+      geminiService: 'not_configured',
+      githubApp: 'not_configured',
+      diagnostics: {
+        apiGateway: gatewayDetail,
+      },
     };
   }
 

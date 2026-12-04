@@ -32,6 +32,7 @@ export interface BackendHealthStatus {
   geminiService: ServiceAvailability;
   githubApp: ServiceAvailability;
   diagnostics?: {
+    apiGateway?: string;
     supabaseDatabase?: string;
   };
   checkedAt?: string;

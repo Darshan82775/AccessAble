@@ -16,7 +16,7 @@ export async function fetchBackendHealth(): Promise<BackendHealthStatus> {
     };
   }
 
-  const res = await apiRequest<BackendHealthStatus>('/health');
+  const res = await apiRequest<BackendHealthStatus>('/health', { skipAuth: true });
   if (!res.ok || !res.data || typeof res.data.apiGateway !== 'string') {
     const gatewayDetail = res.error
       ? [res.error.message, res.error.details].filter(Boolean).join(' — ')

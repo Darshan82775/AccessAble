@@ -15,7 +15,7 @@ const DEFAULT_DEV_CORS_ORIGINS =
   'http://localhost:5173,http://localhost:5174,http://localhost:5175,http://localhost:5179';
 
 function normalizeCorsOrigin(raw: string): string | null {
-  const trimmed = raw.trim();
+  const trimmed = raw.trim().replace(/^['"]+|['"]+$/g, '').trim();
   if (!trimmed || trimmed === '*') return null;
   try {
     const parsed = new URL(trimmed);
@@ -44,6 +44,8 @@ const envSchema = z.object({
   GITHUB_WEBHOOK_SECRET: z.string().trim().optional().default(''),
   GITHUB_CALLBACK_URL: z.string().trim().optional().default(''),
   FRONTEND_APP_URL: z.string().trim().optional().default('http://localhost:5173'),
+  PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: z.string().trim().optional().default(''),
+  PLAYWRIGHT_SCAN_TIMEOUT_MS: z.coerce.number().int().positive().default(45000),
 });
 
 export const serverEnv = envSchema.parse(process.env);

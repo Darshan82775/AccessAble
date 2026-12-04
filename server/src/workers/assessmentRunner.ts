@@ -16,12 +16,12 @@ export async function executeAssessmentJob(params: {
   const db = getSupabaseServiceClient();
   if (!db) return;
 
-  await db
-    .from('assessments')
-    .update({ status: 'running' })
-    .eq('id', params.assessmentId);
-
   try {
+    await db
+      .from('assessments')
+      .update({ status: 'running' })
+      .eq('id', params.assessmentId);
+
     const viewport =
       params.viewportPreset === 'mobile'
         ? { width: 390, height: 844 }
@@ -117,7 +117,7 @@ export async function executeAssessmentJob(params: {
       .update({
         status: 'completed',
         axe_version: scanResult.axeVersion,
-        playwright_version: 'playwright',
+        playwright_version: scanResult.playwrightVersion,
         completed_at: new Date().toISOString(),
       })
       .eq('id', params.assessmentId);

@@ -6,7 +6,7 @@ import {
   serverEnv,
 } from '../config/env.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
-import { isPlaywrightBrowserAvailable } from '../workers/accessibilityScanner.ts';
+import { checkPlaywrightWorkerStatus } from '../workers/accessibilityScanner.ts';
 
 type ServiceStatus = 'connected' | 'not_configured' | 'unreachable' | 'unauthorized';
 
@@ -96,22 +96,28 @@ async function checkSupabaseStorage(): Promise<ServiceStatus> {
   }
 }
 
-healthRouter.get('/', async (_req, res) => {
-  const [dbResult, supabaseAuth, supabaseStorage] = await Promise.all([
+healthRouter.get('/', async (req, res) => {
+  const forcePlaywrightProbe = req.query.probe === 'true';
+  const [dbResult, supabaseAuth, supabaseStorage, playwrightResult] = await Promise.all([
     checkSupabaseDatabase(),
     checkSupabaseAuth(),
     checkSupabaseStorage(),
+    checkPlaywrightWorkerStatus({ forceRefresh: forcePlaywrightProbe }),
   ]);
+
+  const diagnostics: { supabaseDatabase?: string; playwrightWorker?: string } = {};
+  if (dbResult.diagnostic) diagnostics.supabaseDatabase = dbResult.diagnostic;
+  if (playwrightResult.diagnostic) diagnostics.playwrightWorker = playwrightResult.diagnostic;
 
   res.json({
     apiGateway: 'connected',
     supabaseDatabase: dbResult.status,
     supabaseAuth,
     supabaseStorage,
-    playwrightWorker: isPlaywrightBrowserAvailable() ? 'connected' : 'not_configured',
+    playwrightWorker: playwrightResult.status,
     geminiService: isGeminiConfigured() ? 'connected' : 'not_configured',
     githubApp: isGitHubConfigured() ? 'connected' : 'not_configured',
-    diagnostics: dbResult.diagnostic ? { supabaseDatabase: dbResult.diagnostic } : undefined,
+    diagnostics: Object.keys(diagnostics).length > 0 ? diagnostics : undefined,
     checkedAt: new Date().toISOString(),
   });
 });

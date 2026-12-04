@@ -34,6 +34,7 @@ export interface BackendHealthStatus {
   diagnostics?: {
     apiGateway?: string;
     supabaseDatabase?: string;
+    playwrightWorker?: string;
   };
   checkedAt?: string;
 }

@@ -12,8 +12,10 @@ import {
 } from '../lib/archiveSandbox.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
 import {
+  closeBrowserSafely,
   launchAuditBrowser,
   runAccessibilityScan,
+  withAuditBrowserLock,
   type WcagTarget,
 } from './accessibilityScanner.ts';
 
@@ -165,26 +167,31 @@ export async function runVerificationOnLocalWorkspace(params: {
 
     // Layer 3 & 5: Keyboard Traversal + Functional Regression via Playwright
     const browserStart = Date.now();
-    const browser = await launchAuditBrowser();
     const pageErrors: string[] = [];
     let tabFocusMoved = false;
 
-    try {
-      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
-      page.on('pageerror', (err) => pageErrors.push(err.message));
-      await page.goto(staticServer.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+    await withAuditBrowserLock(async () => {
+      let browser: Awaited<ReturnType<typeof launchAuditBrowser>> | null = null;
+      let page: Awaited<ReturnType<Awaited<ReturnType<typeof launchAuditBrowser>>['newPage']>> | null = null;
 
-      const interactiveCount = afterScan.screenReaderSnapshot.focusOrder.length;
-      if (interactiveCount > 0) {
-        await page.keyboard.press('Tab');
-        const activeTag = await page.evaluate(() => document.activeElement?.tagName ?? 'BODY');
-        tabFocusMoved = activeTag !== 'BODY';
-      } else {
-        tabFocusMoved = true;
+      try {
+        browser = await launchAuditBrowser();
+        page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+        page.on('pageerror', (err) => pageErrors.push(err.message));
+        await page.goto(staticServer!.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
+
+        const interactiveCount = afterScan.screenReaderSnapshot.focusOrder.length;
+        if (interactiveCount > 0) {
+          await page.keyboard.press('Tab');
+          const activeTag = await page.evaluate(() => document.activeElement?.tagName ?? 'BODY');
+          tabFocusMoved = activeTag !== 'BODY';
+        } else {
+          tabFocusMoved = true;
+        }
+      } finally {
+        await closeBrowserSafely(browser, undefined, page);
       }
-    } finally {
-      await browser.close();
-    }
+    });
 
     const keyboardPassed =
       tabFocusMoved &&

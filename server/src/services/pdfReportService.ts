@@ -1,4 +1,8 @@
-import { launchAuditBrowser } from '../workers/accessibilityScanner.ts';
+import {
+  closeBrowserSafely,
+  launchAuditBrowser,
+  withAuditBrowserLock,
+} from '../workers/accessibilityScanner.ts';
 
 export interface PdfProjectData {
   id: string;
@@ -827,40 +831,46 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
 
 export async function generateAuditReportPdf(payload: AuditReportPayload): Promise<Buffer> {
   const html = buildAuditReportHtml(payload);
-  const browser = await launchAuditBrowser();
 
-  try {
-    const page = await browser.newPage();
-    await page.setContent(html, { waitUntil: 'load' });
+  return withAuditBrowserLock(async () => {
+    let browser: Awaited<ReturnType<typeof launchAuditBrowser>> | null = null;
+    let page: Awaited<ReturnType<Awaited<ReturnType<typeof launchAuditBrowser>>['newPage']>> | null = null;
 
-    const headerTemplate = `
+    try {
+      browser = await launchAuditBrowser();
+      page = await browser.newPage();
+      page.setDefaultTimeout(20000);
+      await page.setContent(html, { waitUntil: 'load' });
+
+      const headerTemplate = `
       <div style="width:100%;font-size:8px;font-family:sans-serif;color:#64748B;padding:0 14mm;display:flex;justify-content:space-between;border-bottom:1px solid #E2E8F0;padding-bottom:3px;">
         <span>AccessAble Accessibility Audit — ${escapeHtml(payload.project.name)}</span>
         <span>WCAG ${escapeHtml(payload.assessment.wcag_level)} · ${escapeHtml(payload.assessment.id.slice(0, 8))}</span>
       </div>`;
 
-    const footerTemplate = `
+      const footerTemplate = `
       <div style="width:100%;font-size:8px;font-family:sans-serif;color:#64748B;padding:0 14mm;display:flex;justify-content:space-between;border-top:1px solid #E2E8F0;padding-top:3px;">
         <span>Generated ${escapeHtml(formatDateTime(payload.exportedAt))} · Automated findings &amp; AI guidance require manual verification</span>
         <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
       </div>`;
 
-    const pdfBytes = await page.pdf({
-      format: 'A4',
-      printBackground: true,
-      displayHeaderFooter: true,
-      headerTemplate,
-      footerTemplate,
-      margin: {
-        top: '18mm',
-        bottom: '18mm',
-        left: '14mm',
-        right: '14mm',
-      },
-    });
+      const pdfBytes = await page.pdf({
+        format: 'A4',
+        printBackground: true,
+        displayHeaderFooter: true,
+        headerTemplate,
+        footerTemplate,
+        margin: {
+          top: '18mm',
+          bottom: '18mm',
+          left: '14mm',
+          right: '14mm',
+        },
+      });
 
-    return Buffer.from(pdfBytes);
-  } finally {
-    await browser.close();
-  }
+      return Buffer.from(pdfBytes);
+    } finally {
+      await closeBrowserSafely(browser, undefined, page);
+    }
+  });
 }

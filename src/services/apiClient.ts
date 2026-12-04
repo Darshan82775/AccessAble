@@ -5,6 +5,7 @@ import type { ApiErrorPayload, ApiResponse } from '@/types/api';
 export interface RequestOptions extends Omit<RequestInit, 'body'> {
   body?: unknown;
   accessToken?: string;
+  skipAuth?: boolean;
 }
 
 function normalizeError(
@@ -41,8 +42,8 @@ export async function apiRequest<T>(
     headers.set('Content-Type', 'application/json');
   }
 
-  let token = options.accessToken;
-  if (!token) {
+  let token = options.skipAuth ? undefined : options.accessToken;
+  if (!options.skipAuth && !token) {
     const supabase = getSupabaseClient();
     if (supabase) {
       const { data } = await supabase.auth.getSession();

@@ -25,15 +25,15 @@ export async function executeArchiveAssessmentJob(params: {
   const db = getSupabaseServiceClient();
   if (!db) return;
 
-  await db
-    .from('assessments')
-    .update({ status: 'running' })
-    .eq('id', params.assessmentId);
-
   const tempDir = await createIsolatedTempDir('accessable-archive-');
   let staticServer: { url: string; close: () => Promise<void> } | null = null;
 
   try {
+    await db
+      .from('assessments')
+      .update({ status: 'running' })
+      .eq('id', params.assessmentId);
+
     await extractZipSafely(params.zipBuffer, tempDir);
     const projectRoot = await findProjectRoot(tempDir);
     let inspection = await inspectExtractedProject(projectRoot);
@@ -153,7 +153,7 @@ export async function executeArchiveAssessmentJob(params: {
         status: 'completed',
         framework_detected: inspection.framework,
         axe_version: scanResult.axeVersion,
-        playwright_version: 'playwright',
+        playwright_version: scanResult.playwrightVersion,
         completed_at: new Date().toISOString(),
       })
       .eq('id', params.assessmentId);

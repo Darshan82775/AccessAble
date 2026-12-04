@@ -77,6 +77,7 @@ export function SettingsPage() {
       name: 'Playwright + axe-core Worker',
       target: 'Headless accessibility scanning & verification',
       status: backendHealth.playwrightWorker,
+      diagnostic: backendHealth.diagnostics?.playwrightWorker,
       gatewayDependent: true,
     },
     {

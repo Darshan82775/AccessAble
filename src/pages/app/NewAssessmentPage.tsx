@@ -55,7 +55,7 @@ import type {
 export function NewAssessmentPage() {
   useDocumentTitle('New Assessment');
   const [searchParams, setSearchParams] = useSearchParams();
-  const { preferences, activeAssessmentId, setWorkspaceContext } = useAppState();
+  const { preferences, activeAssessmentId, setWorkspaceContext, backendHealth } = useAppState();
   const { pushToast } = useToast();
 
   const [selectedExistingProject, setSelectedExistingProject] = useState<ProjectSummary | null>(null);
@@ -361,7 +361,27 @@ export function NewAssessmentPage() {
       <PageHeader
         title="New Assessment"
         description="Configure a deterministic WCAG assessment from a live website URL, uploaded source-code archive, or connected GitHub repository."
-        badge={<Badge tone={backendReady ? 'emerald' : 'amber'}>{backendReady ? 'Worker Ready' : 'Backend Required'}</Badge>}
+        badge={
+          <Badge
+            tone={
+              !backendReady
+                ? 'amber'
+                : backendHealth.playwrightWorker === 'connected'
+                  ? 'emerald'
+                  : backendHealth.playwrightWorker === 'unreachable'
+                    ? 'rose'
+                    : 'amber'
+            }
+          >
+            {!backendReady
+              ? 'Backend Required'
+              : backendHealth.playwrightWorker === 'connected'
+                ? 'Worker Ready'
+                : backendHealth.playwrightWorker === 'unreachable'
+                  ? 'Worker Unreachable'
+                  : 'Worker Not Configured'}
+          </Badge>
+        }
       />
 
       {!backendReady && (

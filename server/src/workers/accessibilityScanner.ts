@@ -1,6 +1,7 @@
 import fs from 'node:fs';
-import { chromium, type Browser, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type LaunchOptions, type Page } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
+import { serverEnv } from '../config/env.ts';
 import { computeIssuePriority } from '../lib/prioritisation.ts';
 import {
   runInteractionContracts,
@@ -57,9 +58,17 @@ export interface ScanExecutionResult {
   pageUrl: string;
   pageTitle: string;
   axeVersion: string;
+  playwrightVersion: string;
   issues: ScannedIssue[];
   screenReaderSnapshot: CapturedScreenReaderSnapshot;
   interactionContracts: InteractionContractExecutionResult[];
+}
+
+export interface PlaywrightWorkerHealthResult {
+  status: 'connected' | 'not_configured' | 'unreachable';
+  diagnostic?: string;
+  executablePath?: string;
+  browserVersion?: string;
 }
 
 const KNOWN_WINDOWS_BROWSERS = [
@@ -67,31 +76,224 @@ const KNOWN_WINDOWS_BROWSERS = [
   'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
 ];
 
+const KNOWN_LINUX_BROWSERS = [
+  '/usr/bin/chromium',
+  '/usr/bin/chromium-browser',
+  '/usr/bin/google-chrome',
+  '/usr/bin/google-chrome-stable',
+];
+
+const KNOWN_DARWIN_BROWSERS = [
+  '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  '/Applications/Chromium.app/Contents/MacOS/Chromium',
+];
+
+const CONTAINER_CHROMIUM_ARGS = [
+  '--no-sandbox',
+  '--disable-setuid-sandbox',
+  '--disable-dev-shm-usage',
+  '--disable-gpu',
+  '--disable-extensions',
+  '--disable-background-networking',
+  '--disable-default-apps',
+  '--no-first-run',
+  '--mute-audio',
+];
+
+let browserLockTail: Promise<void> = Promise.resolve();
+
+/**
+ * Serializes headless Chromium launches across scans, verification runs,
+ * PDF generation, and health probes so 512 MB RAM containers never spawn
+ * concurrent browser instances.
+ */
+export async function withAuditBrowserLock<T>(task: () => Promise<T>): Promise<T> {
+  const prev = browserLockTail;
+  let release!: () => void;
+  browserLockTail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await prev;
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
+
 export function resolveChromiumExecutablePath(): string | undefined {
-  const explicit = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH?.trim();
+  const explicit = (
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ??
+    serverEnv.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+  )?.trim();
   if (explicit && fs.existsSync(explicit)) return explicit;
-  for (const candidate of KNOWN_WINDOWS_BROWSERS) {
+
+  try {
+    const playwrightBundledPath = chromium.executablePath();
+    if (playwrightBundledPath && fs.existsSync(playwrightBundledPath)) {
+      return playwrightBundledPath;
+    }
+  } catch {
+    // Fallback to OS browser binaries below
+  }
+
+  const osCandidates =
+    process.platform === 'win32'
+      ? KNOWN_WINDOWS_BROWSERS
+      : process.platform === 'darwin'
+        ? KNOWN_DARWIN_BROWSERS
+        : KNOWN_LINUX_BROWSERS;
+
+  for (const candidate of osCandidates) {
     if (fs.existsSync(candidate)) return candidate;
   }
   return undefined;
 }
 
 export function isPlaywrightBrowserAvailable(): boolean {
-  if (resolveChromiumExecutablePath()) return true;
+  return Boolean(resolveChromiumExecutablePath());
+}
+
+export function getChromiumLaunchOptions(executablePath?: string): LaunchOptions {
+  const extraArgs = (process.env.PLAYWRIGHT_CHROMIUM_ARGS ?? '')
+    .split(/\s+/)
+    .map((a) => a.trim())
+    .filter(Boolean);
+
+  const args =
+    process.platform === 'linux'
+      ? [...new Set([...CONTAINER_CHROMIUM_ARGS, ...extraArgs])]
+      : extraArgs.length > 0
+        ? [...new Set(extraArgs)]
+        : undefined;
+
+  return {
+    headless: true,
+    timeout: 15000,
+    ...(executablePath ? { executablePath } : {}),
+    ...(args ? { args } : {}),
+  };
+}
+
+export async function closeBrowserSafely(
+  browser: Browser | null | undefined,
+  context?: BrowserContext | null,
+  page?: Page | null,
+): Promise<void> {
+  if (page) {
+    await page.close().catch(() => undefined);
+  }
+  if (context) {
+    await context.close().catch(() => undefined);
+  }
+  if (!browser) return;
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const defaultPath = chromium.executablePath();
-    return Boolean(defaultPath && fs.existsSync(defaultPath));
-  } catch {
-    return false;
+    await Promise.race([
+      browser.close().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          resolve();
+        }, 5000);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
 export async function launchAuditBrowser(): Promise<Browser> {
   const executablePath = resolveChromiumExecutablePath();
-  if (executablePath) {
-    return chromium.launch({ headless: true, executablePath });
+  return chromium.launch(getChromiumLaunchOptions(executablePath));
+}
+
+const HEALTH_SUCCESS_TTL_MS = 5 * 60 * 1000;
+const HEALTH_FAILURE_TTL_MS = 15 * 1000;
+let cachedHealthProbe: { checkedAt: number; result: PlaywrightWorkerHealthResult } | null = null;
+let inFlightHealthProbe: Promise<PlaywrightWorkerHealthResult> | null = null;
+
+export function resetPlaywrightHealthCache(): void {
+  cachedHealthProbe = null;
+}
+
+export async function checkPlaywrightWorkerStatus(options?: {
+  forceRefresh?: boolean;
+}): Promise<PlaywrightWorkerHealthResult> {
+  const executablePath = resolveChromiumExecutablePath();
+  if (!executablePath) {
+    const res: PlaywrightWorkerHealthResult = {
+      status: 'not_configured',
+      diagnostic:
+        'No Chromium executable found. Install Playwright Chromium ("npx playwright install chromium"), deploy via server/Dockerfile, or set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH.',
+    };
+    cachedHealthProbe = { checkedAt: Date.now(), result: res };
+    return res;
   }
-  return chromium.launch({ headless: true });
+
+  const now = Date.now();
+  if (!options?.forceRefresh && cachedHealthProbe) {
+    const ttl =
+      cachedHealthProbe.result.status === 'connected'
+        ? HEALTH_SUCCESS_TTL_MS
+        : HEALTH_FAILURE_TTL_MS;
+    if (now - cachedHealthProbe.checkedAt < ttl) {
+      return cachedHealthProbe.result;
+    }
+  }
+
+  if (inFlightHealthProbe) {
+    return inFlightHealthProbe;
+  }
+
+  inFlightHealthProbe = withAuditBrowserLock(async () => {
+    let browser: Browser | null = null;
+    let context: BrowserContext | null = null;
+    let page: Page | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    try {
+      const probePromise = (async (): Promise<PlaywrightWorkerHealthResult> => {
+        browser = await chromium.launch(getChromiumLaunchOptions(executablePath));
+        const version = browser.version();
+        context = await browser.newContext();
+        page = await context.newPage();
+        await page.setContent('<!doctype html><html lang="en"><body><main>ok</main></body></html>');
+        return {
+          status: 'connected',
+          executablePath,
+          browserVersion: version,
+        };
+      })();
+
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error('Playwright Chromium health launch timed out after 15000ms.'));
+        }, 15000);
+      });
+
+      const result = await Promise.race([probePromise, timeoutPromise]);
+      cachedHealthProbe = { checkedAt: Date.now(), result };
+      return result;
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Chromium failed to launch in this runtime.';
+      const result: PlaywrightWorkerHealthResult = {
+        status: 'unreachable',
+        diagnostic: message.slice(0, 400),
+        executablePath,
+      };
+      cachedHealthProbe = { checkedAt: Date.now(), result };
+      return result;
+    } finally {
+      if (timer) clearTimeout(timer);
+      await closeBrowserSafely(browser, context, page);
+    }
+  }).finally(() => {
+    inFlightHealthProbe = null;
+  });
+
+  return inFlightHealthProbe;
 }
 
 function axeTagsForWcagLevel(level: WcagTarget): string[] {
@@ -305,132 +507,163 @@ export async function runAccessibilityScan(options: {
   includeInteractionContracts?: boolean;
   viewport?: { width: number; height: number };
   timeoutMs?: number;
+  overallTimeoutMs?: number;
 }): Promise<ScanExecutionResult> {
   const timeoutMs = options.timeoutMs ?? 25000;
-  const browser = await launchAuditBrowser();
+  const overallTimeoutMs =
+    options.overallTimeoutMs ?? Math.max(timeoutMs + 15000, serverEnv.PLAYWRIGHT_SCAN_TIMEOUT_MS);
 
-  try {
-    const context = await browser.newContext({
-      viewport: options.viewport ?? { width: 1440, height: 900 },
-    });
-    const page = await context.newPage();
-    page.setDefaultTimeout(timeoutMs);
+  return withAuditBrowserLock(async () => {
+    let browser: Browser | null = null;
+    let context: BrowserContext | null = null;
+    let page: Page | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
 
-    await page.goto(options.targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
-    await page.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => undefined);
-
-    const finalUrl = page.url();
-    const pageTitle = await page.title();
-
-    const axeResults = await new AxeBuilder({ page })
-      .withTags(axeTagsForWcagLevel(options.wcagLevel))
-      .analyze();
-
-    const issues: ScannedIssue[] = axeResults.violations.map((v) => {
-      const severity = (v.impact ?? 'moderate') as ScannedIssue['severity'];
-      const { criterion, level } = extractWcagMetadata(v.tags);
-      const category = mapAxeCategory(v.id, v.tags);
-      const firstNode = v.nodes[0];
-      const selector = firstNode?.target?.join(', ') || 'document';
-      const domSnippet = firstNode?.html || '';
-      const priority = computeIssuePriority({
-        ruleId: v.id,
-        severity,
-        nodeCount: v.nodes.length,
-        origin: 'deterministic_axe',
+    const executeScan = async (): Promise<ScanExecutionResult> => {
+      browser = await launchAuditBrowser();
+      const browserVersion = browser.version();
+      context = await browser.newContext({
+        viewport: options.viewport ?? { width: 1440, height: 900 },
       });
+      page = await context.newPage();
+      page.setDefaultTimeout(timeoutMs);
 
-      return {
-        ruleId: v.id,
-        title: v.help,
-        severity,
-        priorityScore: priority.priorityScore,
-        priorityRationale: priority.priorityRationale,
-        blocksCriticalTask: priority.blocksCriticalTask,
-        frequencyCount: priority.frequencyCount,
-        findingConfidence: priority.findingConfidence,
-        category,
-        wcagCriterion: criterion,
-        wcagLevel: level,
-        origin: 'deterministic_axe',
-        selector,
-        domSnippet,
-        pageUrl: finalUrl,
-        humanImpactSummary: v.description,
-        affectedUserGroups: inferAffectedUserGroups(category),
-        evidence: {
-          helpUrl: v.helpUrl,
-          nodeCount: v.nodes.length,
-          failureSummary: firstNode?.failureSummary ?? '',
-          tags: v.tags,
-        },
-      };
-    });
+      await page.goto(options.targetUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+      await page.waitForLoadState('networkidle', { timeout: Math.min(5000, timeoutMs) }).catch(() => undefined);
 
-    const screenReaderSnapshot =
-      options.includeScreenReaderSnapshot === false
-        ? {
-            pageUrl: finalUrl,
-            capturedAt: new Date().toISOString(),
-            landmarks: [],
-            headings: [],
-            focusOrder: [],
-            liveRegions: [],
-            tree: [],
-          }
-        : await captureScreenReaderSemantics(page, finalUrl);
+      const finalUrl = page.url();
+      const pageTitle = await page.title();
 
-    const interactionContracts =
-      options.includeInteractionContracts === false
-        ? []
-        : await runInteractionContracts(page);
+      const axeResults = await new AxeBuilder({ page })
+        .withTags(axeTagsForWcagLevel(options.wcagLevel))
+        .analyze();
 
-    for (const contract of interactionContracts) {
-      if (contract.status === 'fail' && contract.failureIssue) {
+      const issues: ScannedIssue[] = axeResults.violations.map((v) => {
+        const severity = (v.impact ?? 'moderate') as ScannedIssue['severity'];
+        const { criterion, level } = extractWcagMetadata(v.tags);
+        const category = mapAxeCategory(v.id, v.tags);
+        const firstNode = v.nodes[0];
+        const selector = firstNode?.target?.join(', ') || 'document';
+        const domSnippet = firstNode?.html || '';
         const priority = computeIssuePriority({
-          ruleId: contract.failureIssue.ruleId,
-          severity: contract.failureIssue.severity,
-          nodeCount: 1,
-          origin: 'interaction_contract',
+          ruleId: v.id,
+          severity,
+          nodeCount: v.nodes.length,
+          origin: 'deterministic_axe',
         });
-        issues.push({
-          ruleId: contract.failureIssue.ruleId,
-          title: contract.failureIssue.title,
-          severity: contract.failureIssue.severity,
+
+        return {
+          ruleId: v.id,
+          title: v.help,
+          severity,
           priorityScore: priority.priorityScore,
           priorityRationale: priority.priorityRationale,
           blocksCriticalTask: priority.blocksCriticalTask,
-          frequencyCount: 1,
+          frequencyCount: priority.frequencyCount,
           findingConfidence: priority.findingConfidence,
-          category: contract.failureIssue.category,
-          wcagCriterion: contract.failureIssue.wcagCriterion,
-          wcagLevel: contract.failureIssue.wcagLevel,
-          origin: 'interaction_contract',
-          selector: contract.failureIssue.selector,
-          domSnippet: contract.failureIssue.domSnippet,
+          category,
+          wcagCriterion: criterion,
+          wcagLevel: level,
+          origin: 'deterministic_axe',
+          selector,
+          domSnippet,
           pageUrl: finalUrl,
-          humanImpactSummary: contract.failureIssue.humanImpactSummary,
-          affectedUserGroups: inferAffectedUserGroups(contract.failureIssue.category),
+          humanImpactSummary: v.description,
+          affectedUserGroups: inferAffectedUserGroups(category),
           evidence: {
-            contractName: contract.contractName,
-            observedBehavior: contract.observedBehavior,
-            steps: contract.evidence.steps,
+            helpUrl: v.helpUrl,
+            nodeCount: v.nodes.length,
+            failureSummary: firstNode?.failureSummary ?? '',
+            tags: v.tags,
           },
-        });
+        };
+      });
+
+      const screenReaderSnapshot =
+        options.includeScreenReaderSnapshot === false
+          ? {
+              pageUrl: finalUrl,
+              capturedAt: new Date().toISOString(),
+              landmarks: [],
+              headings: [],
+              focusOrder: [],
+              liveRegions: [],
+              tree: [],
+            }
+          : await captureScreenReaderSemantics(page, finalUrl);
+
+      const interactionContracts =
+        options.includeInteractionContracts === false
+          ? []
+          : await runInteractionContracts(page);
+
+      for (const contract of interactionContracts) {
+        if (contract.status === 'fail' && contract.failureIssue) {
+          const priority = computeIssuePriority({
+            ruleId: contract.failureIssue.ruleId,
+            severity: contract.failureIssue.severity,
+            nodeCount: 1,
+            origin: 'interaction_contract',
+          });
+          issues.push({
+            ruleId: contract.failureIssue.ruleId,
+            title: contract.failureIssue.title,
+            severity: contract.failureIssue.severity,
+            priorityScore: priority.priorityScore,
+            priorityRationale: priority.priorityRationale,
+            blocksCriticalTask: priority.blocksCriticalTask,
+            frequencyCount: 1,
+            findingConfidence: priority.findingConfidence,
+            category: contract.failureIssue.category,
+            wcagCriterion: contract.failureIssue.wcagCriterion,
+            wcagLevel: contract.failureIssue.wcagLevel,
+            origin: 'interaction_contract',
+            selector: contract.failureIssue.selector,
+            domSnippet: contract.failureIssue.domSnippet,
+            pageUrl: finalUrl,
+            humanImpactSummary: contract.failureIssue.humanImpactSummary,
+            affectedUserGroups: inferAffectedUserGroups(contract.failureIssue.category),
+            evidence: {
+              contractName: contract.contractName,
+              observedBehavior: contract.observedBehavior,
+              steps: contract.evidence.steps,
+            },
+          });
+        }
       }
-    }
 
-    issues.sort((a, b) => b.priorityScore - a.priorityScore);
+      issues.sort((a, b) => b.priorityScore - a.priorityScore);
 
-    return {
-      pageUrl: finalUrl,
-      pageTitle,
-      axeVersion: axeResults.testEngine?.version ?? 'axe-core',
-      issues,
-      screenReaderSnapshot,
-      interactionContracts,
+      return {
+        pageUrl: finalUrl,
+        pageTitle,
+        axeVersion: axeResults.testEngine?.version ?? 'axe-core',
+        playwrightVersion: `playwright/chromium ${browserVersion}`,
+        issues,
+        screenReaderSnapshot,
+        interactionContracts,
+      };
     };
-  } finally {
-    await browser.close();
-  }
+
+    try {
+      const scanPromise = executeScan();
+      // Attach no-op rejection handler so late post-timeout rejections cannot trigger unhandledRejection
+      scanPromise.catch(() => undefined);
+
+      const deadlinePromise = new Promise<never>((_resolve, reject) => {
+        deadlineTimer = setTimeout(() => {
+          reject(
+            new Error(
+              `Accessibility scan timed out after ${overallTimeoutMs}ms for ${options.targetUrl}`,
+            ),
+          );
+        }, overallTimeoutMs);
+      });
+
+      return await Promise.race([scanPromise, deadlinePromise]);
+    } finally {
+      if (deadlineTimer) clearTimeout(deadlineTimer);
+      await closeBrowserSafely(browser, context, page);
+    }
+  });
 }

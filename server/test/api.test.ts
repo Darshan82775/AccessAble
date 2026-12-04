@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import { createApp } from '../src/app.ts';
 import { getAllowedCorsOrigins } from '../src/config/env.ts';
-import { isPlaywrightBrowserAvailable } from '../src/workers/accessibilityScanner.ts';
+import {
+  checkPlaywrightWorkerStatus,
+  isPlaywrightBrowserAvailable,
+} from '../src/workers/accessibilityScanner.ts';
 
 async function withServer(
   fn: (baseUrl: string) => Promise<void>,
@@ -27,15 +30,16 @@ async function withServer(
 
 describe('AccessAble Express API Foundation', () => {
   it('GET /health honestly reports service configuration status', async () => {
+    const expectedPlaywright = await checkPlaywrightWorkerStatus({ forceRefresh: true });
     await withServer(async (baseUrl) => {
       const res = await fetch(`${baseUrl}/health`);
       assert.equal(res.status, 200);
       const body = (await res.json()) as Record<string, unknown>;
       assert.equal(body.apiGateway, 'connected');
-      assert.equal(
-        body.playwrightWorker,
-        isPlaywrightBrowserAvailable() ? 'connected' : 'not_configured',
-      );
+      assert.equal(body.playwrightWorker, expectedPlaywright.status);
+      if (isPlaywrightBrowserAvailable() && expectedPlaywright.status === 'connected') {
+        assert.equal(body.playwrightWorker, 'connected');
+      }
       assert.ok(typeof body.checkedAt === 'string');
     });
   });
@@ -49,10 +53,10 @@ describe('AccessAble Express API Foundation', () => {
     });
   });
 
-  it('parses CORS_ORIGIN, CORS_ORIGINS, and FRONTEND_APP_URL cleanly while normalizing slashes and rejecting wildcards', () => {
+  it('parses CORS_ORIGIN, CORS_ORIGINS, and FRONTEND_APP_URL cleanly while normalizing slashes, quotes, and rejecting wildcards', () => {
     const origins = getAllowedCorsOrigins({
       CORS_ORIGIN: 'http://localhost:5173/ , http://localhost:5174',
-      CORS_ORIGINS: ' https://accessable-app.vercel.app/ , * , invalid-url , https://staging.example.com ',
+      CORS_ORIGINS: ' "https://accessable-app.vercel.app/" , * , invalid-url , https://staging.example.com ',
       FRONTEND_APP_URL: 'https://accessable-app.vercel.app/',
     });
 

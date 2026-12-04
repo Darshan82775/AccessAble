@@ -4,6 +4,7 @@ import http from 'node:http';
 import { computeIssuePriority } from '../src/lib/prioritisation.ts';
 import { generateEvidenceGroundedInsight } from '../src/services/geminiInsightsService.ts';
 import {
+  checkPlaywrightWorkerStatus,
   isPlaywrightBrowserAvailable,
   runAccessibilityScan,
 } from '../src/workers/accessibilityScanner.ts';
@@ -87,6 +88,8 @@ describe('Playwright + axe-core Scanner Integration', () => {
       });
 
       assert.equal(scan.pageTitle, 'AccessAble Scan Fixture');
+      assert.ok(scan.playwrightVersion.startsWith('playwright/chromium '));
+      assert.ok(scan.axeVersion.length > 0);
       assert.ok(scan.issues.some((i) => i.ruleId === 'button-name'));
       assert.ok(scan.issues.some((i) => i.ruleId === 'html-has-lang'));
       assert.ok(scan.screenReaderSnapshot.landmarks.some((l) => l.role === 'main'));
@@ -94,6 +97,68 @@ describe('Playwright + axe-core Scanner Integration', () => {
       assert.ok(scan.screenReaderSnapshot.liveRegions.some((r) => r.mode === 'polite'));
       assert.ok(scan.screenReaderSnapshot.focusOrder.length >= 2);
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('verifies real Chromium launch health and recovers cleanly after scan timeout', async (t) => {
+    if (!isPlaywrightBrowserAvailable()) {
+      t.skip('No Chromium/Chrome/Edge binary available in this environment');
+      return;
+    }
+
+    const health = await checkPlaywrightWorkerStatus({ forceRefresh: true });
+    assert.equal(health.status, 'connected');
+    assert.ok(health.browserVersion && health.browserVersion.length > 0);
+
+    const sockets = new Set<import('node:net').Socket>();
+    let stallRequests = true;
+    const server = http.createServer((_req, res) => {
+      if (stallRequests) {
+        // Deliberately hang response to trigger Playwright scan timeout
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!doctype html><html lang="en"><head><title>Recovered</title></head><body><main><h1>OK</h1></main></body></html>');
+    });
+    server.on('connection', (socket) => {
+      sockets.add(socket);
+      socket.on('close', () => sockets.delete(socket));
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to start timeout test server');
+    }
+
+    const targetUrl = `http://127.0.0.1:${addr.port}/`;
+    try {
+      await assert.rejects(
+        () =>
+          runAccessibilityScan({
+            targetUrl,
+            wcagLevel: '2.2-AA',
+            timeoutMs: 800,
+            overallTimeoutMs: 1200,
+          }),
+        /timed out|Timeout/i,
+      );
+
+      // Tear down stalled sockets and verify lock + browser recover cleanly on a subsequent scan
+      stallRequests = false;
+      for (const s of sockets) s.destroy();
+
+      const recovered = await runAccessibilityScan({
+        targetUrl,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: false,
+        includeInteractionContracts: false,
+      });
+      assert.equal(recovered.pageTitle, 'Recovered');
+    } finally {
+      for (const s of sockets) s.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

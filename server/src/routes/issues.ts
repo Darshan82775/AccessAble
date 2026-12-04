@@ -5,9 +5,8 @@ import { HttpError } from '../middleware/errorHandler.ts';
 import { generateEvidenceGroundedInsight } from '../services/geminiInsightsService.ts';
 
 export const issuesRouter = Router();
-issuesRouter.use(requireAuth);
 
-issuesRouter.get('/issues', async (req: AuthenticatedRequest, res, next) => {
+issuesRouter.get('/issues', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
     let query = db
@@ -76,7 +75,7 @@ issuesRouter.get('/issues', async (req: AuthenticatedRequest, res, next) => {
   }
 });
 
-issuesRouter.get('/insights', async (req: AuthenticatedRequest, res, next) => {
+issuesRouter.get('/insights', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
     let query = db
@@ -128,7 +127,7 @@ issuesRouter.get('/insights', async (req: AuthenticatedRequest, res, next) => {
   }
 });
 
-issuesRouter.post('/issues/:issueId/explain', async (req: AuthenticatedRequest, res, next) => {
+issuesRouter.post('/issues/:issueId/explain', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
     const userId = req.userId!;
@@ -188,7 +187,7 @@ issuesRouter.post('/issues/:issueId/explain', async (req: AuthenticatedRequest, 
   }
 });
 
-issuesRouter.get('/assessments/:id/screen-reader-snapshot', async (req: AuthenticatedRequest, res, next) => {
+issuesRouter.get('/assessments/:id/screen-reader-snapshot', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
     const { data, error } = await db
@@ -220,7 +219,7 @@ issuesRouter.get('/assessments/:id/screen-reader-snapshot', async (req: Authenti
   }
 });
 
-issuesRouter.get('/interaction-contracts', async (_req: AuthenticatedRequest, res, next) => {
+issuesRouter.get('/interaction-contracts', requireAuth, async (_req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
     const { data, error } = await db
@@ -247,7 +246,7 @@ issuesRouter.get('/interaction-contracts', async (_req: AuthenticatedRequest, re
   }
 });
 
-issuesRouter.get('/assessments/:id/interaction-runs', async (req: AuthenticatedRequest, res, next) => {
+issuesRouter.get('/assessments/:id/interaction-runs', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
     const { data, error } = await db

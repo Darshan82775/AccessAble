@@ -12,6 +12,7 @@ import {
   removeDirSafe,
   startEphemeralStaticServer,
 } from '../src/lib/archiveSandbox.ts';
+import { createApp } from '../src/app.ts';
 import { serverEnv } from '../src/config/env.ts';
 import {
   createGitHubAppJwt,
@@ -20,10 +21,13 @@ import {
   downloadRepositoryZipball,
   encryptServerToken,
   exchangeGitHubOAuthCode,
+  fetchInstallationMetadata,
   getInstallationAccessToken,
   listInstallationRepositories,
   listRepositoryBranches,
+  listUserAppInstallations,
   verifyGitHubWebhookSignature,
+  verifyInstallationAccountAndPermissions,
   verifyUserAccessToInstallation,
 } from '../src/lib/githubApp.ts';
 import { HttpError } from '../src/middleware/errorHandler.ts';
@@ -44,6 +48,18 @@ describe('GitHub App Authentication, Sandbox & PR Workflow', () => {
   let createdCommits: Array<{ path: string; branch: string; content: string }> = [];
   let createdPrs: Array<{ title: string; head: string; base: string; body: string }> = [];
   let nextTokenStatus = 201;
+  let mockInstallationsResponse: Array<Record<string, unknown>> = [
+    { id: 9001, app_id: 123456, account: { login: 'Darshan82775', type: 'User' } },
+  ];
+  let mockAppInstallationMeta: Record<string, unknown> = {
+    id: 9001,
+    app_id: 123456,
+    account: { login: 'Darshan82775', type: 'User' },
+    repository_selection: 'selected',
+    permissions: { metadata: 'read', contents: 'write', pull_requests: 'write' },
+    suspended_at: null,
+  };
+  let lastOAuthBody: Record<string, unknown> | null = null;
 
   before(async () => {
     const pair = generateKeyPairSync('rsa', {
@@ -79,6 +95,7 @@ describe('GitHub App Authentication, Sandbox & PR Workflow', () => {
       const rawBody = Buffer.concat(chunks).toString('utf8');
 
       if (url.pathname === '/login/oauth/access_token') {
+        lastOAuthBody = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : null;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ access_token: 'ghu_mock_user_token' }));
         return;
@@ -92,7 +109,19 @@ describe('GitHub App Authentication, Sandbox & PR Workflow', () => {
 
       if (url.pathname === '/user/installations') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ installations: [{ id: 9001 }] }));
+        res.end(JSON.stringify({ installations: mockInstallationsResponse }));
+        return;
+      }
+
+      if (url.pathname === '/app/installations/9001') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(mockAppInstallationMeta));
+        return;
+      }
+
+      if (url.pathname === '/app/installations/9998') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ...mockAppInstallationMeta, id: 9998, app_id: 777777 }));
         return;
       }
 
@@ -403,5 +432,114 @@ describe('GitHub App Authentication, Sandbox & PR Workflow', () => {
     );
     assert.equal(statusUpdates[0]?.status, 'revoked');
     assert.equal(tokenDeletes.length, 1);
+  });
+
+  it('filters installations by app_id, validates permissions & app ownership, and omits redirect_uri when requested', async () => {
+    mockInstallationsResponse = [
+      { id: 9001, app_id: 123456, account: { login: 'Darshan82775', type: 'User' } },
+      { id: 8888, app_id: 999999, account: { login: 'other-app', type: 'User' } },
+    ];
+
+    const tokenNoRedirect = await exchangeGitHubOAuthCode('mock-code', false);
+    assert.equal(tokenNoRedirect, 'ghu_mock_user_token');
+    assert.equal(lastOAuthBody?.redirect_uri, undefined);
+
+    const tokenWithRedirect = await exchangeGitHubOAuthCode('mock-code', true);
+    assert.equal(tokenWithRedirect, 'ghu_mock_user_token');
+    assert.ok(typeof lastOAuthBody?.redirect_uri === 'string');
+
+    const userInstalls = await listUserAppInstallations(tokenWithRedirect);
+    assert.deepEqual(
+      userInstalls.installations.map((i) => i.id),
+      ['9001'],
+    );
+
+    const validMeta = await fetchInstallationMetadata('9001');
+    assert.doesNotThrow(() => verifyInstallationAccountAndPermissions(validMeta, '123456'));
+
+    const wrongAppMeta = await fetchInstallationMetadata('9998');
+    assert.throws(
+      () => verifyInstallationAccountAndPermissions(wrongAppMeta, '123456'),
+      (err: unknown) => err instanceof HttpError && err.status === 403,
+    );
+
+    assert.throws(
+      () =>
+        verifyInstallationAccountAndPermissions(
+          {
+            ...validMeta,
+            permissions: { metadata: 'read', contents: 'read', pull_requests: 'write' },
+          },
+          '123456',
+        ),
+      (err: unknown) => err instanceof HttpError && err.status === 403,
+    );
+  });
+
+  it('enforces auth, validates callback/setup parameters, and checks webhook HMAC via HTTP routes', async () => {
+    const prevWebhookSecret = serverEnv.GITHUB_WEBHOOK_SECRET;
+    serverEnv.GITHUB_WEBHOOK_SECRET = 'test-webhook-secret';
+    const app = createApp(['http://localhost:5173']);
+    const apiServer = http.createServer(app);
+    await new Promise<void>((resolve) => apiServer.listen(0, '127.0.0.1', resolve));
+    const apiAddr = apiServer.address() as { port: number };
+    const apiBase = `http://127.0.0.1:${apiAddr.port}`;
+
+    try {
+      // Unauthenticated requests to protected GitHub endpoints must be rejected
+      for (const endpoint of [
+        '/api/v1/integrations/github',
+        '/api/v1/integrations/github/authorize',
+        '/api/v1/integrations/github/repositories',
+        '/api/v1/integrations/github/repositories/Darshan82775/AccessAble/branches',
+      ]) {
+        const res = await fetch(`${apiBase}${endpoint}`);
+        assert.ok(res.status === 401 || res.status === 503);
+      }
+
+      // Invalid/missing callback params redirect safely with explicit reason
+      const missingRes = await fetch(`${apiBase}/api/v1/integrations/github/callback`, {
+        redirect: 'manual',
+      });
+      assert.equal(missingRes.status, 302);
+      const missingLoc = missingRes.headers.get('location') ?? '';
+      assert.ok(missingLoc.includes('github=error'));
+
+      // Pending org approval redirects cleanly without failing on missing code
+      const reqRes = await fetch(
+        `${apiBase}/api/v1/integrations/github/setup?setup_action=request`,
+        { redirect: 'manual' },
+      );
+      assert.equal(reqRes.status, 302);
+      assert.ok((reqRes.headers.get('location') ?? '').includes('github=pending_approval'));
+
+      // Webhook rejects invalid signature and accepts valid HMAC signature
+      const payload = JSON.stringify({ action: 'deleted', installation: { id: 9001 } });
+      const badWebhook = await fetch(`${apiBase}/api/v1/integrations/github/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-github-event': 'installation',
+          'x-hub-signature-256': `sha256=${'a'.repeat(64)}`,
+        },
+        body: payload,
+      });
+      assert.equal(badWebhook.status, 401);
+
+      const goodSig = createHmac('sha256', 'test-webhook-secret').update(payload).digest('hex');
+      const goodWebhook = await fetch(`${apiBase}/api/v1/integrations/github/webhook`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-github-event': 'installation',
+          'x-hub-signature-256': `sha256=${goodSig}`,
+        },
+        body: payload,
+      });
+      assert.equal(goodWebhook.status, 200);
+    } finally {
+      serverEnv.GITHUB_WEBHOOK_SECRET = prevWebhookSecret;
+      await new Promise<void>((resolve) => apiServer.close(() => resolve()));
+    }
   });
 });

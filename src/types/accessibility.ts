@@ -308,6 +308,8 @@ export interface GitHubConnectionState {
   repositorySelection?: 'all' | 'selected';
   permissions?: Record<string, string>;
   callbackUrl?: string;
+  setupUrl?: string;
+  manageRepositoriesUrl?: string;
   repositories: GitHubRepositoryItem[];
   totalCount?: number;
   page?: number;

@@ -51,6 +51,16 @@ export function GitHubConnectionsPage() {
     const githubParam = searchParams.get('github');
     if (!githubParam) return;
     const reason = searchParams.get('reason');
+    const installationId = searchParams.get('installation_id') ?? undefined;
+    const setupAction = searchParams.get('setup_action') ?? undefined;
+
+    const next = new URLSearchParams(searchParams);
+    next.delete('github');
+    next.delete('reason');
+    next.delete('installation_id');
+    next.delete('setup_action');
+    setSearchParams(next, { replace: true });
+
     if (githubParam === 'connected') {
       pushToast({
         title: 'GitHub App connected',
@@ -58,17 +68,62 @@ export function GitHubConnectionsPage() {
         variant: 'success',
       });
       void connection.reload();
-    } else {
+      return;
+    }
+
+    if (githubParam === 'pending_approval') {
       pushToast({
-        title: 'GitHub App installation incomplete',
-        description: reason ? `Callback status: ${reason}` : 'Authorization did not complete.',
+        title: 'Approval requested on GitHub',
+        description: 'An organization administrator must approve the installation before connecting.',
+        variant: 'info',
+      });
+      return;
+    }
+
+    if (githubParam === 'suspended') {
+      pushToast({
+        title: 'GitHub App installation suspended',
+        description: 'Unsuspend the installation on GitHub to restore repository access.',
         variant: 'warning',
       });
+      void connection.reload();
+      return;
     }
-    const next = new URLSearchParams(searchParams);
-    next.delete('github');
-    next.delete('reason');
-    setSearchParams(next, { replace: true });
+
+    if (githubParam === 'verify_installation' && installationId) {
+      void (async () => {
+        if (setupAction === 'update') {
+          const syncRes = await githubService.syncConnection();
+          if (syncRes.ok && syncRes.data?.connected) {
+            pushToast({
+              title: 'GitHub repositories updated',
+              description: 'Repository selection and permissions refreshed.',
+              variant: 'success',
+            });
+            await connection.reload();
+            return;
+          }
+        }
+
+        const authRes = await githubService.getOAuthAuthorizeUrl({ installationId });
+        if (authRes.ok && authRes.data?.authorizeUrl) {
+          window.location.assign(authRes.data.authorizeUrl);
+        } else {
+          pushToast({
+            title: 'GitHub verification incomplete',
+            description: authRes.error?.message ?? 'Click Connect GitHub App to finish linking your installation.',
+            variant: 'warning',
+          });
+        }
+      })();
+      return;
+    }
+
+    pushToast({
+      title: 'GitHub App installation incomplete',
+      description: reason ? `Callback status: ${reason}` : 'Authorization did not complete.',
+      variant: 'warning',
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -92,7 +147,9 @@ export function GitHubConnectionsPage() {
   const handleAuthorize = async () => {
     setAuthorizing(true);
     try {
-      const res = await githubService.getOAuthAuthorizeUrl();
+      const res = await githubService.getOAuthAuthorizeUrl({
+        intent: isConnected ? 'manage' : 'connect',
+      });
       if (!res.ok || !res.data?.authorizeUrl) {
         pushToast({
           title: 'GitHub App not configured',
@@ -251,12 +308,24 @@ export function GitHubConnectionsPage() {
                 </div>
               </div>
             )}
-            {conn?.callbackUrl && (
-              <div className="rounded-lg border border-slate-800 bg-[#060913]/80 p-3">
-                <p className="text-slate-400">Callback URL</p>
-                <p className="mt-1 break-all font-mono text-[11px] text-slate-300">
-                  {conn.callbackUrl}
-                </p>
+            {(conn?.callbackUrl || conn?.setupUrl) && (
+              <div className="space-y-2 rounded-lg border border-slate-800 bg-[#060913]/80 p-3">
+                {conn?.callbackUrl && (
+                  <div>
+                    <p className="text-slate-400">OAuth Callback URL</p>
+                    <p className="mt-1 break-all font-mono text-[11px] text-slate-300">
+                      {conn.callbackUrl}
+                    </p>
+                  </div>
+                )}
+                {conn?.setupUrl && (
+                  <div>
+                    <p className="text-slate-400">Installation Setup URL (optional)</p>
+                    <p className="mt-1 break-all font-mono text-[11px] text-slate-300">
+                      {conn.setupUrl}
+                    </p>
+                  </div>
+                )}
               </div>
             )}
             <div className="flex items-start gap-2.5 rounded-lg border border-slate-800 bg-[#060913]/80 p-3 text-slate-300">

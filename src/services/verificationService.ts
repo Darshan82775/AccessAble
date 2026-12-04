@@ -109,10 +109,29 @@ export const githubService = {
     );
   },
 
-  getOAuthAuthorizeUrl(): Promise<ApiResponse<{ authorizeUrl: string; callbackUrl?: string }>> {
-    return apiRequest<{ authorizeUrl: string; callbackUrl?: string }>(
-      '/api/v1/integrations/github/authorize',
+  getOAuthAuthorizeUrl(options?: {
+    intent?: 'connect' | 'install' | 'manage';
+    installationId?: string;
+  }): Promise<ApiResponse<{ authorizeUrl: string; callbackUrl?: string; setupUrl?: string; flowType?: string }>> {
+    const params = new URLSearchParams();
+    if (options?.intent) params.set('intent', options.intent);
+    if (options?.installationId) params.set('installation_id', options.installationId);
+    const qs = params.toString();
+    return apiRequest<{ authorizeUrl: string; callbackUrl?: string; setupUrl?: string; flowType?: string }>(
+      `/api/v1/integrations/github/authorize${qs ? `?${qs}` : ''}`,
     );
+  },
+
+  syncConnection(): Promise<
+    ApiResponse<{
+      connected: boolean;
+      status: string;
+      installationId?: string;
+      accountLogin?: string;
+      repositorySelection?: 'all' | 'selected';
+    }>
+  > {
+    return apiRequest('/api/v1/integrations/github/sync', { method: 'POST' });
   },
 
   listRepositories(

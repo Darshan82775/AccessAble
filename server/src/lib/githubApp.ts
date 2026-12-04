@@ -190,7 +190,19 @@ export async function fetchInstallationMetadata(
   };
 }
 
-export async function exchangeGitHubOAuthCode(code: string): Promise<string> {
+export async function exchangeGitHubOAuthCode(
+  code: string,
+  includeRedirectUri = true,
+): Promise<string> {
+  const payload: Record<string, string> = {
+    client_id: serverEnv.GITHUB_CLIENT_ID,
+    client_secret: serverEnv.GITHUB_CLIENT_SECRET,
+    code,
+  };
+  if (includeRedirectUri) {
+    payload.redirect_uri = getGitHubCallbackUrl();
+  }
+
   const response = await fetch(`${getGitHubWebBase()}/login/oauth/access_token`, {
     method: 'POST',
     headers: {
@@ -198,12 +210,7 @@ export async function exchangeGitHubOAuthCode(code: string): Promise<string> {
       'Content-Type': 'application/json',
       'User-Agent': 'AccessAble-GitHub-App/1.0',
     },
-    body: JSON.stringify({
-      client_id: serverEnv.GITHUB_CLIENT_ID,
-      client_secret: serverEnv.GITHUB_CLIENT_SECRET,
-      code,
-      redirect_uri: getGitHubCallbackUrl(),
-    }),
+    body: JSON.stringify(payload),
     signal: AbortSignal.timeout(15000),
   });
 
@@ -211,21 +218,31 @@ export async function exchangeGitHubOAuthCode(code: string): Promise<string> {
     throw new HttpError(401, 'UNAUTHORIZED', 'Failed to exchange GitHub authorization code.');
   }
 
-  const body = (await response.json()) as { access_token?: string; error_description?: string };
+  const body = (await response.json()) as {
+    access_token?: string;
+    error?: string;
+    error_description?: string;
+  };
   if (!body.access_token) {
     throw new HttpError(
       401,
       'UNAUTHORIZED',
-      body.error_description ?? 'GitHub authorization did not issue a user access token.',
+      body.error_description ?? body.error ?? 'GitHub authorization did not issue a user access token.',
     );
   }
   return body.access_token;
 }
 
-export async function verifyUserAccessToInstallation(
+export interface UserAccessibleInstallation {
+  id: string;
+  appId?: number;
+  accountLogin?: string;
+  accountType?: 'User' | 'Organization';
+}
+
+export async function listUserAppInstallations(
   userAccessToken: string,
-  targetInstallationId?: string,
-): Promise<{ githubUserLogin: string; installationId: string }> {
+): Promise<{ githubUserLogin: string; installations: UserAccessibleInstallation[] }> {
   const userRes = await githubFetchJson<{ login?: string }>(`${getGitHubApiBase()}/user`, {
     headers: { Authorization: `Bearer ${userAccessToken}` },
   });
@@ -234,7 +251,11 @@ export async function verifyUserAccessToInstallation(
   }
 
   const instRes = await githubFetchJson<{
-    installations?: Array<{ id: number }>;
+    installations?: Array<{
+      id: number;
+      app_id?: number;
+      account?: { login?: string; type?: string };
+    }>;
   }>(`${getGitHubApiBase()}/user/installations?per_page=100`, {
     headers: { Authorization: `Bearer ${userAccessToken}` },
   });
@@ -243,7 +264,66 @@ export async function verifyUserAccessToInstallation(
     throw new HttpError(403, 'FORBIDDEN', 'Unable to verify GitHub App installations for this user.');
   }
 
-  const accessibleIds = instRes.data.installations.map((i) => String(i.id));
+  const expectedAppId = serverEnv.GITHUB_APP_ID?.trim();
+  const filtered = instRes.data.installations.filter(
+    (inst) => inst.app_id === undefined || !expectedAppId || String(inst.app_id) === expectedAppId,
+  );
+
+  return {
+    githubUserLogin: userRes.data.login,
+    installations: filtered.map((i) => ({
+      id: String(i.id),
+      appId: i.app_id,
+      accountLogin: i.account?.login,
+      accountType: i.account?.type === 'Organization' ? 'Organization' : 'User',
+    })),
+  };
+}
+
+export function verifyInstallationAccountAndPermissions(
+  meta: GitHubInstallationMetadata,
+  expectedAppId: string,
+): void {
+  if (expectedAppId && String(meta.appId) !== String(expectedAppId)) {
+    throw new HttpError(
+      403,
+      'FORBIDDEN',
+      'GitHub App installation belongs to a different GitHub App.',
+    );
+  }
+
+  if (!meta.accountLogin) {
+    throw new HttpError(
+      422,
+      'VALIDATION_ERROR',
+      'GitHub App installation is missing account information.',
+    );
+  }
+
+  const metadataAccess = meta.permissions.metadata;
+  const contentsAccess = meta.permissions.contents;
+  const pullRequestsAccess = meta.permissions.pull_requests;
+
+  const hasMetadata = metadataAccess === 'read' || metadataAccess === 'write';
+  const hasContents = contentsAccess === 'write';
+  const hasPullRequests = pullRequestsAccess === 'write';
+
+  if (!hasMetadata || !hasContents || !hasPullRequests) {
+    throw new HttpError(
+      403,
+      'FORBIDDEN',
+      'GitHub App installation is missing required permissions (Metadata: Read, Contents: Read & Write, Pull requests: Read & Write).',
+    );
+  }
+}
+
+export async function verifyUserAccessToInstallation(
+  userAccessToken: string,
+  targetInstallationId?: string,
+): Promise<{ githubUserLogin: string; installationId: string }> {
+  const { githubUserLogin, installations } = await listUserAppInstallations(userAccessToken);
+  const accessibleIds = installations.map((i) => i.id);
+
   if (targetInstallationId) {
     if (!accessibleIds.includes(String(targetInstallationId))) {
       throw new HttpError(
@@ -253,7 +333,7 @@ export async function verifyUserAccessToInstallation(
       );
     }
     return {
-      githubUserLogin: userRes.data.login,
+      githubUserLogin,
       installationId: String(targetInstallationId),
     };
   }
@@ -267,7 +347,7 @@ export async function verifyUserAccessToInstallation(
   }
 
   return {
-    githubUserLogin: userRes.data.login,
+    githubUserLogin,
     installationId: accessibleIds[0],
   };
 }

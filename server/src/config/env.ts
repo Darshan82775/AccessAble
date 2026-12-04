@@ -98,9 +98,17 @@ export function isGitHubConfigured(): boolean {
 
 export function getGitHubCallbackUrl(): string {
   if (serverEnv.GITHUB_CALLBACK_URL) {
-    return serverEnv.GITHUB_CALLBACK_URL;
+    return serverEnv.GITHUB_CALLBACK_URL.replace(/\/+$/, '');
   }
   return `http://localhost:${serverEnv.PORT}/api/v1/integrations/github/callback`;
+}
+
+export function getGitHubSetupUrl(): string {
+  const callback = getGitHubCallbackUrl();
+  if (callback.endsWith('/callback')) {
+    return `${callback.slice(0, -'/callback'.length)}/setup`;
+  }
+  return `${callback}/setup`;
 }
 
 export function getFrontendAppUrl(): string {

@@ -190,6 +190,18 @@ issuesRouter.post('/issues/:issueId/explain', requireAuth, async (req: Authentic
 issuesRouter.get('/assessments/:id/screen-reader-snapshot', requireAuth, async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
+    const { data: assessment, error: assessErr } = await db
+      .from('assessments')
+      .select('id, project_id, status, target_label, error_message')
+      .eq('id', req.params.id)
+      .eq('user_id', req.userId!)
+      .maybeSingle();
+
+    if (assessErr) throw new HttpError(500, 'SERVER_ERROR', assessErr.message);
+    if (!assessment) {
+      throw new HttpError(404, 'NOT_FOUND', 'Assessment not found.');
+    }
+
     const { data, error } = await db
       .from('screen_reader_results')
       .select('*')
@@ -200,19 +212,103 @@ issuesRouter.get('/assessments/:id/screen-reader-snapshot', requireAuth, async (
       .maybeSingle();
 
     if (error) throw new HttpError(500, 'SERVER_ERROR', error.message);
-    if (!data) {
-      throw new HttpError(404, 'NOT_FOUND', 'No screen reader snapshot found for this assessment.');
+
+    if (data) {
+      res.json({
+        assessmentId: data.assessment_id,
+        status: 'ready',
+        assessmentStatus: assessment.status,
+        includeScreenReaderSnapshot: true,
+        capturedAt: data.captured_at,
+        pageUrl: data.page_url,
+        tree: data.tree_snapshot ?? [],
+        landmarks: data.landmarks ?? [],
+        headings: data.headings ?? [],
+        focusOrder: data.focus_order ?? [],
+        liveRegions: data.live_regions ?? [],
+        errorMessage: null,
+      });
+      return;
+    }
+
+    // Check queued activity metadata to distinguish disabled capture from genuine failures
+    let includeScreenReaderSnapshot = true;
+    const { data: events } = await db
+      .from('activity_events')
+      .select('metadata')
+      .eq('user_id', req.userId!)
+      .eq('project_id', assessment.project_id)
+      .eq('event_type', 'assessment')
+      .order('created_at', { ascending: false })
+      .limit(25);
+
+    const configEvent = (events ?? []).find((ev) => {
+      const meta = ev.metadata as {
+        assessmentId?: string;
+        includeScreenReaderSnapshot?: unknown;
+      } | null;
+      return (
+        meta?.assessmentId === assessment.id &&
+        typeof meta?.includeScreenReaderSnapshot === 'boolean'
+      );
+    });
+    const metaInclude = (configEvent?.metadata as { includeScreenReaderSnapshot?: boolean } | null)
+      ?.includeScreenReaderSnapshot;
+    if (typeof metaInclude === 'boolean') {
+      includeScreenReaderSnapshot = metaInclude;
+    }
+
+    if (!includeScreenReaderSnapshot) {
+      res.json({
+        assessmentId: assessment.id,
+        status: 'disabled',
+        assessmentStatus: assessment.status,
+        includeScreenReaderSnapshot: false,
+        capturedAt: null,
+        pageUrl: assessment.target_label,
+        tree: [],
+        landmarks: [],
+        headings: [],
+        focusOrder: [],
+        liveRegions: [],
+        errorMessage: null,
+      });
+      return;
+    }
+
+    if (assessment.status === 'queued' || assessment.status === 'running') {
+      res.json({
+        assessmentId: assessment.id,
+        status: 'pending',
+        assessmentStatus: assessment.status,
+        includeScreenReaderSnapshot: true,
+        capturedAt: null,
+        pageUrl: assessment.target_label,
+        tree: [],
+        landmarks: [],
+        headings: [],
+        focusOrder: [],
+        liveRegions: [],
+        errorMessage: null,
+      });
+      return;
     }
 
     res.json({
-      assessmentId: data.assessment_id,
-      capturedAt: data.captured_at,
-      pageUrl: data.page_url,
-      tree: data.tree_snapshot ?? [],
-      landmarks: data.landmarks ?? [],
-      headings: data.headings ?? [],
-      focusOrder: data.focus_order ?? [],
-      liveRegions: data.live_regions ?? [],
+      assessmentId: assessment.id,
+      status: 'failed',
+      assessmentStatus: assessment.status,
+      includeScreenReaderSnapshot: true,
+      capturedAt: null,
+      pageUrl: assessment.target_label,
+      tree: [],
+      landmarks: [],
+      headings: [],
+      focusOrder: [],
+      liveRegions: [],
+      errorMessage:
+        (assessment.error_message as string | null) ??
+        'Screen reader snapshot was enabled, but no accessibility tree snapshot was saved for this assessment.',
     });
   } catch (err) {
     next(err);

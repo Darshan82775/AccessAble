@@ -61,6 +61,8 @@ export const assessmentsService = {
       projectName: string;
       wcagLevel: '2.1-AA' | '2.2-AA' | '2.2-AAA';
       sourceType: Extract<AssessmentSourceType, 'archive'>;
+      includeKeyboardAudit?: boolean;
+      includeScreenReaderSnapshot?: boolean;
     },
   ): Promise<ApiResponse<AssessmentRecord>> {
     const formData = new FormData();
@@ -69,6 +71,12 @@ export const assessmentsService = {
     formData.append('projectName', config.projectName);
     formData.append('wcagLevel', config.wcagLevel);
     formData.append('sourceType', config.sourceType);
+    if (config.includeKeyboardAudit !== undefined) {
+      formData.append('includeKeyboardAudit', String(config.includeKeyboardAudit));
+    }
+    if (config.includeScreenReaderSnapshot !== undefined) {
+      formData.append('includeScreenReaderSnapshot', String(config.includeScreenReaderSnapshot));
+    }
     return apiRequest<AssessmentRecord>('/api/v1/assessments/upload', {
       method: 'POST',
       body: formData,

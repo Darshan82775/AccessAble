@@ -50,6 +50,18 @@ export async function requireAuth(
     return;
   }
 
+  const isEmailUser =
+    data.user.app_metadata?.provider === 'email' ||
+    (Array.isArray(data.user.app_metadata?.providers) &&
+      data.user.app_metadata.providers.includes('email'));
+  if (isEmailUser && !data.user.email_confirmed_at && !data.user.confirmed_at) {
+    res.status(401).json({
+      code: 'UNAUTHORIZED',
+      message: 'Email verification is required before accessing protected workspace resources.',
+    });
+    return;
+  }
+
   req.userId = data.user.id;
   req.userEmail = data.user.email;
   req.accessToken = token;

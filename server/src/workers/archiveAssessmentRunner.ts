@@ -168,16 +168,21 @@ export async function executeArchiveAssessmentJob(params: {
             insertedIssues = rows ?? [];
           }
 
-          await db.from('screen_reader_results').insert({
-            assessment_id: params.assessmentId,
-            user_id: params.userId,
-            page_url: scanResult.screenReaderSnapshot.pageUrl,
-            tree_snapshot: scanResult.screenReaderSnapshot.tree,
-            landmarks: scanResult.screenReaderSnapshot.landmarks,
-            headings: scanResult.screenReaderSnapshot.headings,
-            focus_order: scanResult.screenReaderSnapshot.focusOrder,
-            live_regions: scanResult.screenReaderSnapshot.liveRegions,
-          });
+          if (params.includeScreenReaderSnapshot !== false) {
+            const { error: srErr } = await db.from('screen_reader_results').insert({
+              assessment_id: params.assessmentId,
+              user_id: params.userId,
+              page_url: scanResult.screenReaderSnapshot.pageUrl,
+              tree_snapshot: scanResult.screenReaderSnapshot.tree,
+              landmarks: scanResult.screenReaderSnapshot.landmarks,
+              headings: scanResult.screenReaderSnapshot.headings,
+              focus_order: scanResult.screenReaderSnapshot.focusOrder,
+              live_regions: scanResult.screenReaderSnapshot.liveRegions,
+            });
+            if (srErr) {
+              throw new Error(`Failed to persist archive screen reader snapshot: ${srErr.message}`);
+            }
+          }
 
           await persistInteractionContractRuns({
             assessmentId: params.assessmentId,

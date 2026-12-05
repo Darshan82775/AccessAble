@@ -528,12 +528,27 @@ async function captureScreenReaderSemantics(
   const capturedAt = new Date().toISOString();
 
   const semanticData = await page.evaluate(() => {
+    function escapeIdent(value: string): string {
+      return typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(value)
+        : value.replace(/[^A-Za-z0-9_-]/g, '\\$&');
+    }
+
     function buildSelector(el: Element): string {
-      if (el.id) return `#${el.id}`;
+      if (el.id) return `#${escapeIdent(el.id)}`;
       const tag = el.tagName.toLowerCase();
+      const nameAttr = el.getAttribute('name');
+      if (nameAttr && nameAttr.trim()) {
+        return `${tag}[name="${nameAttr.trim().replace(/"/g, '\\"')}"]`;
+      }
       const cls =
         typeof el.className === 'string' && el.className.trim()
-          ? `.${el.className.trim().split(/\s+/).slice(0, 2).join('.')}`
+          ? `.${el.className
+              .trim()
+              .split(/\s+/)
+              .slice(0, 2)
+              .map((c) => escapeIdent(c))
+              .join('.')}`
           : '';
       return `${tag}${cls}`;
     }
@@ -555,7 +570,11 @@ async function captureScreenReaderSemantics(
       const alt = el.getAttribute('alt');
       if (alt && alt.trim()) return alt.trim();
 
-      if (el instanceof HTMLInputElement || el instanceof HTMLSelectElement || el instanceof HTMLTextAreaElement) {
+      if (
+        el instanceof HTMLInputElement ||
+        el instanceof HTMLSelectElement ||
+        el instanceof HTMLTextAreaElement
+      ) {
         if (el.id) {
           const label = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
           if (label?.textContent?.trim()) return label.textContent.trim();
@@ -565,7 +584,52 @@ async function captureScreenReaderSemantics(
       }
 
       const text = el.textContent?.trim();
-      return text ? text.slice(0, 120) : null;
+      return text ? text.slice(0, 140) : null;
+    }
+
+    function computeAccessibleDescription(el: Element): string | null {
+      const ariaDesc = el.getAttribute('aria-description');
+      if (ariaDesc && ariaDesc.trim()) return ariaDesc.trim().slice(0, 180);
+
+      const describedBy = el.getAttribute('aria-describedby');
+      if (describedBy) {
+        const text = describedBy
+          .split(/\s+/)
+          .map((id) => document.getElementById(id)?.textContent?.trim() ?? '')
+          .filter(Boolean)
+          .join(' ');
+        if (text) return text.slice(0, 180);
+      }
+
+      const title = el.getAttribute('title');
+      if (title && title.trim()) return title.trim().slice(0, 180);
+      return null;
+    }
+
+    function inferRole(el: Element): string {
+      const explicitRole = el.getAttribute('role');
+      if (explicitRole && explicitRole.trim()) return explicitRole.trim().toLowerCase();
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'header') return 'banner';
+      if (tag === 'nav') return 'navigation';
+      if (tag === 'main') return 'main';
+      if (tag === 'aside') return 'complementary';
+      if (tag === 'footer') return 'contentinfo';
+      if (tag === 'a') return 'link';
+      if (tag === 'button') return 'button';
+      if (tag === 'img') return 'image';
+      if (tag === 'form') return 'form';
+      if (tag === 'select') return 'combobox';
+      if (tag === 'textarea') return 'textbox';
+      if (tag === 'input') {
+        const type = (el.getAttribute('type') ?? 'text').toLowerCase();
+        if (type === 'checkbox') return 'checkbox';
+        if (type === 'radio') return 'radio';
+        if (type === 'submit' || type === 'button' || type === 'reset') return 'button';
+        return 'textbox';
+      }
+      if (/^h[1-6]$/.test(tag)) return 'heading';
+      return tag;
     }
 
     const landmarkSelectors =
@@ -613,15 +677,7 @@ async function captureScreenReaderSemantics(
       .slice(0, 80)
       .map((el, idx) => ({
         order: idx + 1,
-        role:
-          el.getAttribute('role') ??
-          (el.tagName === 'A'
-            ? 'link'
-            : el.tagName === 'BUTTON'
-              ? 'button'
-              : el.tagName === 'INPUT'
-                ? 'textbox'
-                : el.tagName.toLowerCase()),
+        role: inferRole(el),
         name: computeAccessibleName(el),
         selector: buildSelector(el),
       }));
@@ -642,25 +698,336 @@ async function captureScreenReaderSemantics(
         };
       });
 
-    const tree = focusOrder.slice(0, 40).map((item, idx) => ({
-      id: `node-${idx + 1}`,
-      role: item.role,
-      accessibleName: item.name,
-      description: null,
-      states: {},
-      focusable: true,
-      tabIndex: 0,
-      selector: item.selector,
-      children: [],
-    }));
+    // DOM semantic fallback tree includes non-focusable landmarks, headings, images, live regions, and focusable controls
+    const semanticNodeSelector = [
+      landmarkSelectors,
+      'h1, h2, h3, h4, h5, h6, [role="heading"]',
+      focusableSelector,
+      'img[alt], form[aria-label], form[aria-labelledby], [role="dialog"], [role="alertdialog"], [role="button"], [role="link"], [role="status"], [role="alert"], [aria-live]',
+    ].join(', ');
 
-    return { landmarks, headings, focusOrder, liveRegions, tree };
+    const seenElements = new Set<Element>();
+    const domTree: CapturedScreenReaderSnapshot['tree'] = [];
+    for (const el of Array.from(document.querySelectorAll(semanticNodeSelector))) {
+      if (seenElements.has(el) || domTree.length >= 100) continue;
+      if (el.closest('[aria-hidden="true"]')) continue;
+      seenElements.add(el);
+
+      const role = inferRole(el);
+      const isInteractive = el.matches(focusableSelector);
+      const states: Record<string, string | boolean> = {};
+      for (const attr of ['aria-expanded', 'aria-pressed', 'aria-checked', 'aria-selected', 'aria-disabled', 'aria-invalid', 'aria-current', 'aria-live', 'aria-modal']) {
+        const val = el.getAttribute(attr);
+        if (val !== null) {
+          states[attr.replace(/^aria-/, '')] =
+            val === 'true' ? true : val === 'false' ? false : val;
+        }
+      }
+      if ((el as HTMLInputElement).required) states.required = true;
+      if ((el as HTMLButtonElement).disabled) states.disabled = true;
+
+      const tagHeadingMatch = /^H([1-6])$/.exec(el.tagName);
+      const ariaLevel = Number(el.getAttribute('aria-level'));
+      const headingLevel =
+        role === 'heading'
+          ? tagHeadingMatch
+            ? Number(tagHeadingMatch[1])
+            : Number.isFinite(ariaLevel) && ariaLevel > 0
+              ? ariaLevel
+              : 2
+          : undefined;
+      const landmarkRoles = new Set(['banner', 'navigation', 'main', 'complementary', 'contentinfo', 'region', 'search', 'form']);
+      const liveAttr = el.getAttribute('aria-live');
+      const liveRegion: 'off' | 'polite' | 'assertive' | undefined =
+        liveAttr === 'assertive' || role === 'alert'
+          ? 'assertive'
+          : liveAttr === 'polite' || role === 'status'
+            ? 'polite'
+            : undefined;
+
+      domTree.push({
+        id: `node-${domTree.length + 1}`,
+        role,
+        accessibleName: computeAccessibleName(el),
+        description: computeAccessibleDescription(el),
+        states,
+        ...(headingLevel ? { headingLevel } : {}),
+        ...(landmarkRoles.has(role) ? { landmarkType: role } : {}),
+        ...(liveRegion ? { liveRegion } : {}),
+        focusable: isInteractive,
+        ...(isInteractive ? { tabIndex: (el as HTMLElement).tabIndex } : {}),
+        selector: buildSelector(el),
+        children: [],
+      });
+    }
+
+    return { landmarks, headings, focusOrder, liveRegions, domTree };
   });
+
+  // Prefer the real Chromium CDP Accessibility Tree when available
+  let cdpTree: CapturedScreenReaderSnapshot['tree'] = [];
+  let cdp: Awaited<ReturnType<BrowserContext['newCDPSession']>> | null = null;
+  try {
+    cdp = await page.context().newCDPSession(page);
+    type CdpAxValue = { value?: unknown };
+    type CdpAxNode = {
+      nodeId: string;
+      ignored?: boolean;
+      role?: CdpAxValue;
+      name?: CdpAxValue;
+      description?: CdpAxValue;
+      childIds?: string[];
+      backendDOMNodeId?: number;
+      properties?: Array<{ name: string; value?: CdpAxValue }>;
+    };
+
+    const axResult = (await cdp.send('Accessibility.getFullAXTree')) as { nodes?: CdpAxNode[] };
+    const rawNodes = axResult?.nodes ?? [];
+    if (rawNodes.length > 0) {
+      const nodeMap = new Map<string, CdpAxNode>();
+      for (const n of rawNodes) {
+        nodeMap.set(n.nodeId, n);
+      }
+
+      const root = rawNodes.find((n) => n.role?.value === 'RootWebArea') ?? rawNodes[0];
+      const visited = new Set<string>();
+      const collected: CdpAxNode[] = [];
+      const landmarkRoles = new Set([
+        'banner',
+        'navigation',
+        'main',
+        'complementary',
+        'contentinfo',
+        'region',
+        'search',
+        'form',
+      ]);
+      const interactiveRoles = new Set([
+        'link',
+        'button',
+        'textbox',
+        'searchbox',
+        'checkbox',
+        'radio',
+        'combobox',
+        'listbox',
+        'option',
+        'switch',
+        'slider',
+        'spinbutton',
+        'tab',
+        'tabpanel',
+        'menuitem',
+        'menuitemcheckbox',
+        'menuitemradio',
+        'treeitem',
+      ]);
+      const structuralRoles = new Set([
+        'RootWebArea',
+        'heading',
+        'image',
+        'img',
+        'dialog',
+        'alertdialog',
+        'alert',
+        'status',
+        'log',
+        'timer',
+        'marquee',
+        'table',
+        'list',
+        'listitem',
+        'article',
+      ]);
+
+      const extractStates = (node: CdpAxNode): Record<string, string | boolean> => {
+        const states: Record<string, string | boolean> = {};
+        for (const prop of node.properties ?? []) {
+          const val = prop.value?.value;
+          if (val === undefined || val === null) continue;
+          if (
+            typeof val === 'boolean' ||
+            typeof val === 'string' ||
+            typeof val === 'number'
+          ) {
+            if (prop.name === 'url' || prop.name === 'describedby') continue;
+            states[prop.name] = typeof val === 'number' ? String(val) : val;
+          }
+        }
+        return states;
+      };
+
+      const readStaticText = (node: CdpAxNode): string => {
+        const directName = typeof node.name?.value === 'string' ? node.name.value.trim() : '';
+        if (directName) return directName.slice(0, 140);
+        const parts: string[] = [];
+        for (const childId of node.childIds ?? []) {
+          const child = nodeMap.get(childId);
+          if (!child) continue;
+          const childRole = String(child.role?.value ?? '');
+          if (childRole === 'StaticText') {
+            const text = typeof child.name?.value === 'string' ? child.name.value.trim() : '';
+            if (text) parts.push(text);
+          }
+        }
+        return parts.join(' ').trim().slice(0, 140);
+      };
+
+      const walk = (nodeId: string) => {
+        if (collected.length >= 100 || visited.has(nodeId)) return;
+        visited.add(nodeId);
+        const node = nodeMap.get(nodeId);
+        if (!node) return;
+
+        const role = String(node.role?.value ?? '').trim();
+        const isSkipRole =
+          !role ||
+          role === 'none' ||
+          role === 'presentation' ||
+          role === 'InlineTextBox' ||
+          role === 'LineBreak' ||
+          role === 'StaticText' ||
+          role === 'LabelText';
+
+        if (!node.ignored && !isSkipRole) {
+          const states = extractStates(node);
+          const name = readStaticText(node);
+          const desc =
+            typeof node.description?.value === 'string' ? node.description.value.trim() : '';
+          const isFocusable = states.focusable === true;
+          const isImportantGeneric =
+            role === 'generic' &&
+            (Boolean(name) || Boolean(desc) || isFocusable || Boolean(states.live));
+
+          if (
+            structuralRoles.has(role) ||
+            landmarkRoles.has(role) ||
+            interactiveRoles.has(role) ||
+            isFocusable ||
+            Boolean(states.live) ||
+            isImportantGeneric ||
+            (role !== 'generic' && Boolean(name))
+          ) {
+            collected.push(node);
+          }
+        }
+
+        for (const childId of node.childIds ?? []) {
+          if (collected.length >= 100) break;
+          walk(childId);
+        }
+      };
+
+      if (root) {
+        walk(root.nodeId);
+      }
+
+      // If page only has RootWebArea with no descendant semantics, avoid emitting a bare RootWebArea alone unless semanticData is also empty and page has a title
+      const nonRootCount = collected.filter((n) => n.role?.value !== 'RootWebArea').length;
+      if (nonRootCount > 0 || semanticData.domTree.length === 0) {
+        const resolvedNodes: CapturedScreenReaderSnapshot['tree'] = [];
+        for (const axNode of collected) {
+          const roleRaw = String(axNode.role?.value ?? 'generic');
+          const role = roleRaw === 'img' ? 'image' : roleRaw;
+          const states = extractStates(axNode);
+          const name = readStaticText(axNode);
+          const descRaw =
+            typeof axNode.description?.value === 'string'
+              ? axNode.description.value.trim().slice(0, 180)
+              : '';
+          const focusable = states.focusable === true;
+          let selector = role === 'RootWebArea' ? 'document' : role;
+
+          if (axNode.backendDOMNodeId && role !== 'RootWebArea') {
+            try {
+              const resolved = (await cdp.send('DOM.resolveNode', {
+                backendNodeId: axNode.backendDOMNodeId,
+              })) as { object?: { objectId?: string } };
+              const objectId = resolved?.object?.objectId;
+              if (objectId) {
+                try {
+                  const evalRes = (await cdp.send('Runtime.callFunctionOn', {
+                    objectId,
+                    returnByValue: true,
+                    functionDeclaration: `function() {
+                      const el = this;
+                      if (!(el instanceof Element)) return el.nodeName === '#document' ? 'document' : '';
+                      if (el.id) return '#' + el.id;
+                      const tag = el.tagName.toLowerCase();
+                      const nameAttr = el.getAttribute('name');
+                      if (nameAttr && nameAttr.trim()) return tag + '[name="' + nameAttr.trim().replace(/"/g, '\\\\"') + '"]';
+                      const cls = typeof el.className === 'string' && el.className.trim()
+                        ? '.' + el.className.trim().split(/\\s+/).slice(0, 2).join('.')
+                        : '';
+                      return tag + cls;
+                    }`,
+                  })) as { result?: { value?: unknown } };
+                  if (typeof evalRes?.result?.value === 'string' && evalRes.result.value) {
+                    selector = evalRes.result.value;
+                  }
+                } finally {
+                  await cdp.send('Runtime.releaseObject', { objectId }).catch(() => undefined);
+                }
+              }
+            } catch {
+              // Element detached or unresolvable; retain role selector fallback
+            }
+          }
+
+          const rawLevel = Number(states.level);
+          const headingLevel =
+            role === 'heading' && Number.isFinite(rawLevel) && rawLevel > 0 ? rawLevel : undefined;
+          const liveProp = typeof states.live === 'string' ? states.live : undefined;
+          const liveRegion: 'off' | 'polite' | 'assertive' | undefined =
+            liveProp === 'assertive' || role === 'alert'
+              ? 'assertive'
+              : liveProp === 'polite' || role === 'status'
+                ? 'polite'
+                : undefined;
+
+          // If RootWebArea has no name and zero non-root nodes, skip bare RootWebArea so an empty page reports empty tree cleanly
+          if (role === 'RootWebArea' && nonRootCount === 0 && !name) {
+            continue;
+          }
+
+          resolvedNodes.push({
+            id: `node-${resolvedNodes.length + 1}`,
+            role,
+            accessibleName: name || null,
+            description: descRaw || null,
+            states,
+            ...(headingLevel ? { headingLevel } : {}),
+            ...(landmarkRoles.has(role) ? { landmarkType: role } : {}),
+            ...(liveRegion ? { liveRegion } : {}),
+            focusable,
+            ...(focusable ? { tabIndex: 0 } : {}),
+            selector,
+            children: [],
+          });
+        }
+        cdpTree = resolvedNodes;
+      }
+    }
+  } catch (err) {
+    console.warn(
+      `[screen-reader-snapshot] CDP Accessibility.getFullAXTree fallback to DOM walker: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    if (cdp) {
+      await cdp.detach().catch(() => undefined);
+    }
+  }
+
+  const tree = cdpTree.length > 0 ? cdpTree : semanticData.domTree;
 
   return {
     pageUrl,
     capturedAt,
-    ...semanticData,
+    landmarks: semanticData.landmarks,
+    headings: semanticData.headings,
+    focusOrder: semanticData.focusOrder,
+    liveRegions: semanticData.liveRegions,
+    tree,
   };
 }
 
@@ -981,7 +1348,7 @@ export async function runAccessibilityScan(options: {
             );
       logStage(
         'screen_reader_completed',
-        `headings=${screenReaderSnapshot.headings.length} landmarks=${screenReaderSnapshot.landmarks.length}`,
+        `tree=${screenReaderSnapshot.tree.length} headings=${screenReaderSnapshot.headings.length} landmarks=${screenReaderSnapshot.landmarks.length} focus=${screenReaderSnapshot.focusOrder.length}`,
       );
 
       currentStage = 'interaction_contracts';

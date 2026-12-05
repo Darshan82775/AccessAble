@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   AudioWaveform,
@@ -44,9 +44,23 @@ const MANUAL_AT_CHECKLIST = [
   },
 ];
 
+function flattenTreeNodes(nodes: ScreenReaderNode[]): ScreenReaderNode[] {
+  const flattened: ScreenReaderNode[] = [];
+  const visit = (list: ScreenReaderNode[]) => {
+    for (const node of list) {
+      flattened.push(node);
+      if (Array.isArray(node.children) && node.children.length > 0) {
+        visit(node.children);
+      }
+    }
+  };
+  visit(nodes);
+  return flattened;
+}
+
 export function ScreenReaderLabPage() {
   useDocumentTitle('Screen Reader Lab');
-  const { activeAssessmentId } = useAppState();
+  const { activeAssessmentId, contextRevision } = useAppState();
   const [tab, setTab] = useState('properties');
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [checkedItems, setCheckedItems] = useState<Record<string, boolean>>({});
@@ -54,20 +68,49 @@ export function ScreenReaderLabPage() {
   const fetcher = useCallback(async () => {
     if (!activeAssessmentId) {
       return {
-        ok: false as const,
-        error: {
-          code: 'BACKEND_NOT_CONFIGURED' as const,
-          message: 'No active assessment selected for accessibility tree inspection.',
+        ok: true as const,
+        data: {
+          assessmentId: '',
+          status: 'disabled' as const,
+          capturedAt: null,
+          pageUrl: '',
+          tree: [],
+          landmarks: [],
+          headings: [],
+          focusOrder: [],
+          liveRegions: [],
         },
       };
     }
     return screenReaderService.getSnapshot(activeAssessmentId);
-  }, [activeAssessmentId]);
+    // contextRevision ensures switching/updating assessments triggers a fresh snapshot fetch
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAssessmentId, contextRevision]);
 
   const snapshot = useBackendResource<ScreenReaderSnapshot>(fetcher);
   const data = snapshot.data;
+
+  useEffect(() => {
+    setSelectedNodeId(null);
+  }, [activeAssessmentId]);
+
+  useEffect(() => {
+    if (!activeAssessmentId || data?.status !== 'pending') return;
+    const timer = window.setTimeout(() => {
+      void snapshot.reload();
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [activeAssessmentId, data?.status, snapshot]);
+
+  const treeNodes = useMemo(
+    () => (data?.tree ? flattenTreeNodes(data.tree) : []),
+    [data?.tree],
+  );
   const selectedNode: ScreenReaderNode | null =
-    data?.tree.find((n) => n.id === selectedNodeId) ?? data?.tree[0] ?? null;
+    treeNodes.find((n) => n.id === selectedNodeId) ?? treeNodes[0] ?? null;
+
+  const isInitialLoading =
+    snapshot.status === 'loading' && data?.assessmentId !== activeAssessmentId;
 
   const toggleChecklist = (id: string) => {
     setCheckedItems((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -79,8 +122,10 @@ export function ScreenReaderLabPage() {
         title="Screen Reader Lab"
         description="Inspect computed accessible names, roles, descriptions, states, headings, landmarks, keyboard focus order, live regions, and manual AT verification checklists."
         badge={
-          <Badge tone={data ? 'emerald' : 'electric'}>
-            {data ? `Captured: ${data.pageUrl}` : 'Accessibility Tree Inspector'}
+          <Badge tone={data?.status === 'ready' ? 'emerald' : 'electric'}>
+            {data?.status === 'ready' && data.pageUrl
+              ? `Captured: ${data.pageUrl}`
+              : 'Accessibility Tree Inspector'}
           </Badge>
         }
       />
@@ -113,13 +158,12 @@ export function ScreenReaderLabPage() {
         <BackendNotice
           title={
             snapshot.error?.code === 'NOT_FOUND'
-              ? 'No accessibility snapshot recorded for this assessment'
+              ? 'Selected assessment was not found'
               : 'Snapshot unavailable for selected assessment'
           }
           description={
-            snapshot.error?.code === 'NOT_FOUND'
-              ? 'This assessment does not have a saved screen reader accessibility tree snapshot yet (it may still be running, or screen reader snapshot capture was disabled).'
-              : 'Could not retrieve the accessibility snapshot for the active assessment.'
+            snapshot.error?.message ||
+            'Could not retrieve the accessibility snapshot for the active assessment.'
           }
           integrationTarget="Express (/api/v1/assessments/:id/screen-reader-snapshot)"
           error={snapshot.error}
@@ -165,11 +209,47 @@ export function ScreenReaderLabPage() {
                 </CardDescription>
               </CardHeader>
               <CardContent>
-                {snapshot.status === 'loading' ? (
+                {isInitialLoading ? (
                   <Skeleton className="h-48 w-full" />
-                ) : data?.tree.length ? (
+                ) : !activeAssessmentId ? (
+                  <EmptyState
+                    icon={AudioWaveform}
+                    title="No assessment selected"
+                    description="Select a project and assessment above or start a new assessment with Screen Reader Snapshot enabled."
+                  />
+                ) : snapshot.status === 'error' ? (
+                  <EmptyState
+                    icon={AlertTriangle}
+                    title="Snapshot request failed"
+                    description={
+                      snapshot.error?.message ||
+                      'Could not load the accessibility tree snapshot from the backend.'
+                    }
+                  />
+                ) : data?.status === 'pending' ? (
+                  <EmptyState
+                    icon={AudioWaveform}
+                    title="Capturing accessibility tree snapshot..."
+                    description="Playwright is still running this assessment. The computed accessibility tree will appear automatically once scanning finishes."
+                  />
+                ) : data?.status === 'disabled' ? (
+                  <EmptyState
+                    icon={AudioWaveform}
+                    title="Screen Reader Snapshot disabled"
+                    description="Screen Reader Snapshot was turned off when this assessment was created. Run a new assessment with Screen Reader Snapshot enabled to inspect the accessibility tree."
+                  />
+                ) : data?.status === 'failed' ? (
+                  <EmptyState
+                    icon={AlertTriangle}
+                    title="Accessibility snapshot failed"
+                    description={
+                      data.errorMessage ||
+                      'This assessment did not produce a screen reader snapshot.'
+                    }
+                  />
+                ) : treeNodes.length > 0 ? (
                   <ul className="max-h-96 space-y-1.5 overflow-y-auto pr-1 text-xs">
-                    {data.tree.map((node) => (
+                    {treeNodes.map((node) => (
                       <li key={node.id}>
                         <button
                           type="button"
@@ -199,8 +279,8 @@ export function ScreenReaderLabPage() {
                 ) : (
                   <EmptyState
                     icon={AudioWaveform}
-                    title="Awaiting accessibility tree snapshot"
-                    description="Run an assessment with Screen Reader Snapshot enabled to browse tree nodes and structural semantics previews."
+                    title="No semantic accessibility nodes captured"
+                    description="The snapshot completed, but the rendered page exposed no semantic or focusable accessibility tree nodes."
                   />
                 )}
               </CardContent>
@@ -216,14 +296,24 @@ export function ScreenReaderLabPage() {
               <CardContent className="space-y-4">
                 <dl className="divide-y divide-slate-800/80 text-xs">
                   {[
-                    ['Accessible Name', selectedNode?.accessibleName ?? 'None (missing)'],
+                    ['Accessible Name', selectedNode ? (selectedNode.accessibleName ?? 'None (missing)') : '—'],
                     ['Computed Role', selectedNode?.role ?? '—'],
-                    ['Accessible Description', selectedNode?.description ?? 'None'],
+                    ['Accessible Description', selectedNode ? (selectedNode.description ?? 'None') : '—'],
                     ['Focusable', selectedNode ? (selectedNode.focusable ? 'Yes' : 'No') : '—'],
+                    [
+                      'States / Attributes',
+                      selectedNode
+                        ? Object.keys(selectedNode.states ?? {}).length > 0
+                          ? Object.entries(selectedNode.states)
+                              .map(([k, v]) => `${k}=${String(v)}`)
+                              .join(', ')
+                          : 'None'
+                        : '—',
+                    ],
                     ['DOM Selector', selectedNode?.selector ?? '—'],
                   ].map(([label, val]) => (
                     <div key={label} className="flex items-center justify-between gap-2 py-2.5">
-                      <dt className="text-slate-400">{label}</dt>
+                      <dt className="shrink-0 text-slate-400">{label}</dt>
                       <dd className="truncate font-mono text-slate-200">{val}</dd>
                     </div>
                   ))}

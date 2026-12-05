@@ -99,7 +99,7 @@ export async function executeAssessmentJob(params: {
         }
 
         if (params.includeScreenReaderSnapshot) {
-          await db.from('screen_reader_results').insert({
+          const { error: srErr } = await db.from('screen_reader_results').insert({
             assessment_id: params.assessmentId,
             user_id: params.userId,
             page_url: scanResult.screenReaderSnapshot.pageUrl,
@@ -109,6 +109,9 @@ export async function executeAssessmentJob(params: {
             focus_order: scanResult.screenReaderSnapshot.focusOrder,
             live_regions: scanResult.screenReaderSnapshot.liveRegions,
           });
+          if (srErr) {
+            throw new Error(`Failed to persist screen reader snapshot: ${srErr.message}`);
+          }
         }
 
         await persistInteractionContractRuns({

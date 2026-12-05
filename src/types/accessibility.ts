@@ -189,8 +189,12 @@ export interface ScreenReaderNode {
 
 export interface ScreenReaderSnapshot {
   assessmentId: string;
-  capturedAt: string;
+  status?: 'ready' | 'pending' | 'disabled' | 'failed';
+  assessmentStatus?: AssessmentStatus;
+  includeScreenReaderSnapshot?: boolean;
+  capturedAt: string | null;
   pageUrl: string;
+  errorMessage?: string | null;
   tree: ScreenReaderNode[];
   landmarks: Array<{ role: string; label: string | null; selector: string }>;
   headings: Array<{ level: number; text: string; selector: string }>;

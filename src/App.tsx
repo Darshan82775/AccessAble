@@ -1,12 +1,12 @@
-import { Suspense, lazy } from 'react';
+import { Suspense, lazy, type ReactNode } from 'react';
 import { MotionConfig } from 'framer-motion';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
 import { AppShell } from '@/components/layout/AppShell';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { TooltipProvider } from '@/components/ui/Tooltip';
 import { LandingPage } from '@/pages/LandingPage';
 import { AppStateProvider } from '@/state/AppStateContext';
-import { AuthProvider } from '@/state/AuthContext';
+import { AuthProvider, useAuth } from '@/state/AuthContext';
 
 const ResearchMethodologyPage = lazy(() =>
   import('@/pages/ResearchMethodologyPage').then((m) => ({ default: m.ResearchMethodologyPage })),
@@ -16,6 +16,9 @@ const SignInPage = lazy(() =>
 );
 const SignUpPage = lazy(() =>
   import('@/pages/SignUpPage').then((m) => ({ default: m.SignUpPage })),
+);
+const AuthCallbackPage = lazy(() =>
+  import('@/pages/AuthCallbackPage').then((m) => ({ default: m.AuthCallbackPage })),
 );
 
 const OverviewPage = lazy(() =>
@@ -68,6 +71,56 @@ function RouteLoadingFallback() {
   );
 }
 
+function RequireVerifiedAuth({ children }: { children: ReactNode }) {
+  const { isConfigured, isAuthenticated, unverifiedUserEmail, loading } = useAuth();
+  const location = useLocation();
+
+  if (!isConfigured) {
+    return <>{children}</>;
+  }
+  if (loading) {
+    return (
+      <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
+        <RouteLoadingFallback />
+      </div>
+    );
+  }
+  if (!isAuthenticated) {
+    return (
+      <Navigate
+        to="/signin"
+        replace
+        state={{
+          from: `${location.pathname}${location.search}`,
+          verificationRequired: Boolean(unverifiedUserEmail),
+        }}
+      />
+    );
+  }
+  return <>{children}</>;
+}
+
+/**
+ * If Supabase Redirect URLs fallback sends confirmation params (?code=..., ?token_hash=..., #access_token=..., #error=...)
+ * to the root landing URL "/", forward cleanly to "/auth/callback".
+ */
+function LandingOrAuthCallback() {
+  const location = useLocation();
+  const search = new URLSearchParams(location.search);
+  const hash = new URLSearchParams(location.hash.startsWith('#') ? location.hash.slice(1) : '');
+  const hasAuthParams =
+    search.has('code') ||
+    search.has('token_hash') ||
+    search.has('error') ||
+    hash.has('access_token') ||
+    hash.has('error');
+
+  if (hasAuthParams) {
+    return <Navigate to={`/auth/callback${location.search}${location.hash}`} replace />;
+  }
+  return <LandingPage />;
+}
+
 export function App() {
   return (
     <MotionConfig reducedMotion="user">
@@ -77,12 +130,20 @@ export function App() {
             <BrowserRouter>
               <Suspense fallback={<RouteLoadingFallback />}>
                 <Routes>
-                  <Route path="/" element={<LandingPage />} />
+                  <Route path="/" element={<LandingOrAuthCallback />} />
                   <Route path="/research" element={<ResearchMethodologyPage />} />
                   <Route path="/signin" element={<SignInPage />} />
                   <Route path="/signup" element={<SignUpPage />} />
+                  <Route path="/auth/callback" element={<AuthCallbackPage />} />
 
-                  <Route path="/app" element={<AppShell />}>
+                  <Route
+                    path="/app"
+                    element={
+                      <RequireVerifiedAuth>
+                        <AppShell />
+                      </RequireVerifiedAuth>
+                    }
+                  >
                     <Route index element={<Navigate to="/app/overview" replace />} />
                     <Route path="overview" element={<OverviewPage />} />
                     <Route path="assessments/new" element={<NewAssessmentPage />} />

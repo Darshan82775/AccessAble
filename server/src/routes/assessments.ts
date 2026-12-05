@@ -333,6 +333,18 @@ assessmentsRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
         );
       }
 
+      await db.from('activity_events').insert({
+        user_id: userId,
+        project_id: project.id,
+        event_type: 'assessment',
+        summary: `Queued WCAG ${body.wcagLevel} GitHub assessment for ${targetLabel} (${project.reused ? 'existing project' : 'new project'})`,
+        metadata: {
+          assessmentId: assessment.id,
+          includeScreenReaderSnapshot: body.includeScreenReaderSnapshot,
+          includeKeyboardAudit: body.includeKeyboardAudit,
+        },
+      });
+
       void executeGitHubAssessmentJob({
         assessmentId: assessment.id as string,
         projectId: project.id,
@@ -396,6 +408,11 @@ assessmentsRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
       project_id: project.id,
       event_type: 'assessment',
       summary: `Queued WCAG ${body.wcagLevel} URL assessment for ${ssrf.normalizedUrl} (${project.reused ? 'existing project' : 'new project'})`,
+      metadata: {
+        assessmentId: assessment.id,
+        includeScreenReaderSnapshot: body.includeScreenReaderSnapshot,
+        includeKeyboardAudit: body.includeKeyboardAudit,
+      },
     });
 
     void executeAssessmentJob({
@@ -463,6 +480,14 @@ assessmentsRouter.post(
           projectId: z.string().uuid().optional(),
           projectName: z.string().trim().min(1).max(120),
           wcagLevel: z.enum(['2.1-AA', '2.2-AA', '2.2-AAA']).default('2.2-AA'),
+          includeKeyboardAudit: z
+            .union([z.boolean(), z.enum(['true', 'false'])])
+            .optional()
+            .transform((val) => (val === undefined ? true : val === true || val === 'true')),
+          includeScreenReaderSnapshot: z
+            .union([z.boolean(), z.enum(['true', 'false'])])
+            .optional()
+            .transform((val) => (val === undefined ? true : val === true || val === 'true')),
         })
         .parse(req.body);
 
@@ -512,6 +537,18 @@ assessmentsRouter.post(
         throw new HttpError(500, 'SERVER_ERROR', assessErr?.message ?? 'Failed to queue archive assessment.');
       }
 
+      await db.from('activity_events').insert({
+        user_id: userId,
+        project_id: project.id,
+        event_type: 'assessment',
+        summary: `Queued WCAG ${meta.wcagLevel} archive assessment for ${file.originalname} (${project.reused ? 'existing project' : 'new project'})`,
+        metadata: {
+          assessmentId: assessment.id,
+          includeScreenReaderSnapshot: meta.includeScreenReaderSnapshot,
+          includeKeyboardAudit: meta.includeKeyboardAudit,
+        },
+      });
+
       if (lower.endsWith('.zip')) {
         handedOffToJob = true;
         trackedReq._handedOffToArchiveJob = true;
@@ -522,6 +559,7 @@ assessmentsRouter.post(
           zipFilePath: file.path,
           archiveLabel: file.originalname,
           wcagLevel: meta.wcagLevel,
+          includeScreenReaderSnapshot: meta.includeScreenReaderSnapshot,
         });
       }
 

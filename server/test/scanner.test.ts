@@ -221,4 +221,96 @@ describe('Playwright + axe-core Scanner Integration', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('captures computed accessibility tree nodes (names, roles, descriptions, states, selectors) even without focusable controls', async (t) => {
+    if (!isPlaywrightBrowserAvailable()) {
+      t.skip('No Chromium/Chrome/Edge binary available in this environment');
+      return;
+    }
+
+    let mode: 'rich' | 'headings-only' = 'rich';
+    const richHtml = `<!doctype html>
+<html lang="en">
+  <head><title>Semantic Snapshot Fixture</title></head>
+  <body>
+    <header><nav aria-label="Main Navigation"><a href="#content">Skip to content</a></nav></header>
+    <main id="content">
+      <h1>Catalog Overview</h1>
+      <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="Store Banner" />
+      <label for="search-box">Search products</label>
+      <input id="search-box" type="search" aria-describedby="search-hint" required />
+      <p id="search-hint">Search by SKU or product title.</p>
+      <button id="filter-btn" type="button" aria-expanded="false">Filters</button>
+    </main>
+  </body>
+</html>`;
+    const headingsOnlyHtml = `<!doctype html><html lang="en"><head><title>Gateway</title></head><body><h1>Forbidden</h1><p>Access denied</p></body></html>`;
+
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(mode === 'rich' ? richHtml : headingsOnlyHtml);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to start snapshot fixture server');
+    }
+
+    const targetUrl = `http://127.0.0.1:${addr.port}/`;
+    try {
+      const richScan = await runAccessibilityScan({
+        targetUrl,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+      });
+
+      const tree = richScan.screenReaderSnapshot.tree;
+      assert.ok(tree.length >= 5, `Expected semantic tree nodes, got ${tree.length}`);
+      const headingNode = tree.find((n) => n.role === 'heading' && n.accessibleName === 'Catalog Overview');
+      assert.ok(headingNode, 'Expected heading node in computed tree');
+      assert.equal(headingNode.focusable, false);
+      assert.equal(headingNode.selector, 'h1');
+
+      const searchNode = tree.find((n) => n.selector === '#search-box');
+      assert.ok(searchNode, 'Expected described search input in computed tree');
+      assert.equal(searchNode.accessibleName, 'Search products');
+      assert.equal(searchNode.description, 'Search by SKU or product title.');
+      assert.equal(searchNode.focusable, true);
+
+      const filterBtn = tree.find((n) => n.selector === '#filter-btn');
+      assert.ok(filterBtn, 'Expected filter button in computed tree');
+      assert.equal(filterBtn.role, 'button');
+      assert.equal(filterBtn.states.expanded, false);
+
+      // Non-focusable page (0 focusOrder items) must still produce tree nodes instead of empty tree
+      mode = 'headings-only';
+      const headingsOnlyScan = await runAccessibilityScan({
+        targetUrl,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+      });
+      assert.equal(headingsOnlyScan.screenReaderSnapshot.focusOrder.length, 0);
+      assert.ok(
+        headingsOnlyScan.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'heading' && n.accessibleName === 'Forbidden' && n.selector === 'h1',
+        ),
+        'Expected heading node even when focusOrder is empty',
+      );
+
+      // Disabled snapshot produces empty tree
+      const disabledScan = await runAccessibilityScan({
+        targetUrl,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: false,
+        includeInteractionContracts: false,
+      });
+      assert.equal(disabledScan.screenReaderSnapshot.tree.length, 0);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

@@ -304,6 +304,8 @@ export function NewAssessmentPage() {
               projectName: projectName.trim(),
               wcagLevel,
               sourceType: 'archive',
+              includeKeyboardAudit,
+              includeScreenReaderSnapshot,
             })
           : sourceType === 'github'
             ? await assessmentsService.create({

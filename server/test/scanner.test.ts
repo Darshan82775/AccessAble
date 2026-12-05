@@ -313,4 +313,187 @@ describe('Playwright + axe-core Scanner Integration', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('handles non-focusable, dynamic, iframe, empty-page, CDP fallback, and dual-failure snapshot cases', async (t) => {
+    if (!isPlaywrightBrowserAvailable()) {
+      t.skip('No Chromium/Chrome/Edge binary available in this environment');
+      return;
+    }
+
+    const richSemanticHtml = `<!doctype html>
+<html lang="en">
+  <head><title>Non-Focusable & Shadow Fixture</title></head>
+  <body>
+    <article>
+      <h1>Editorial Summary</h1>
+      <p>Static semantic paragraph without interactive controls.</p>
+      <img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="Editorial Hero" />
+      <ul><li>First point</li></ul>
+    </article>
+  </body>
+</html>`;
+
+    const dynamicHtml = `<!doctype html>
+<html lang="en">
+  <head><title>Dynamic Hydration Fixture</title></head>
+  <body>
+    <div id="mount">Loading...</div>
+    <script>
+      setTimeout(() => {
+        document.getElementById('mount').innerHTML =
+          '<main><h1>Hydrated Dashboard</h1><button id="dyn-btn" type="button" aria-expanded="false">Open Filters</button></main>';
+      }, 350);
+    </script>
+  </body>
+</html>`;
+
+    const iframeHostHtml = `<!doctype html>
+<html lang="en">
+  <head><title>Iframe Host Fixture</title></head>
+  <body>
+    <h1>Outer Shell</h1>
+    <iframe title="Embedded App" src="/iframe-child"></iframe>
+  </body>
+</html>`;
+
+    const iframeChildHtml = `<!doctype html>
+<html lang="en">
+  <body>
+    <main>
+      <h2>Child Frame Heading</h2>
+      <button id="frame-btn" type="button">Inside Frame</button>
+    </main>
+  </body>
+</html>`;
+
+    const emptyHtml = `<!doctype html><html lang="en"><body></body></html>`;
+
+    const server = http.createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (req.url === '/non-focusable') return res.end(richSemanticHtml);
+      if (req.url === '/dynamic') return res.end(dynamicHtml);
+      if (req.url === '/iframe-host') return res.end(iframeHostHtml);
+      if (req.url === '/iframe-child') return res.end(iframeChildHtml);
+      return res.end(emptyHtml);
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    if (!addr || typeof addr === 'string') {
+      server.close();
+      throw new Error('Failed to start regression fixture server');
+    }
+
+    const base = `http://127.0.0.1:${addr.port}`;
+    try {
+      // 2. Only non-focusable semantic elements
+      const nonFocus = await runAccessibilityScan({
+        targetUrl: `${base}/non-focusable`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+      });
+      assert.equal(nonFocus.screenReaderSnapshot.captureStatus, 'captured');
+      assert.equal(nonFocus.screenReaderSnapshot.focusOrder.length, 0);
+      assert.ok(
+        nonFocus.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'heading' && n.accessibleName === 'Editorial Summary',
+        ),
+      );
+      assert.ok(
+        nonFocus.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'image' && n.accessibleName === 'Editorial Hero',
+        ),
+      );
+
+      // 3. Dynamically rendered SPA page
+      const dynamicScan = await runAccessibilityScan({
+        targetUrl: `${base}/dynamic`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+      });
+      assert.equal(dynamicScan.screenReaderSnapshot.captureStatus, 'captured');
+      assert.ok(
+        dynamicScan.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'heading' && n.accessibleName === 'Hydrated Dashboard',
+        ),
+      );
+      assert.ok(
+        dynamicScan.screenReaderSnapshot.tree.some(
+          (n) => n.selector === '#dyn-btn' && n.role === 'button' && n.accessibleName === 'Open Filters',
+        ),
+      );
+
+      // 4. Iframe content
+      const iframeScan = await runAccessibilityScan({
+        targetUrl: `${base}/iframe-host`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+      });
+      assert.equal(iframeScan.screenReaderSnapshot.captureStatus, 'captured');
+      assert.ok(
+        iframeScan.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'heading' && n.accessibleName === 'Child Frame Heading',
+        ),
+        'Expected child iframe heading inside captured tree',
+      );
+      assert.ok(
+        iframeScan.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'button' && n.accessibleName === 'Inside Frame',
+        ),
+        'Expected child iframe button inside captured tree',
+      );
+
+      // 5. Genuinely empty page
+      const emptyScan = await runAccessibilityScan({
+        targetUrl: `${base}/empty`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+      });
+      assert.equal(emptyScan.screenReaderSnapshot.captureStatus, 'empty');
+      assert.equal(emptyScan.screenReaderSnapshot.tree.length, 0);
+
+      // 6. CDP failure where DOM fallback succeeds on a real Chromium page
+      const fallbackScan = await runAccessibilityScan({
+        targetUrl: `${base}/iframe-host`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+        screenReaderCaptureOptions: {
+          forceFailure: { cdpError: 'Simulated CDP disconnect' },
+        },
+      });
+      assert.equal(fallbackScan.screenReaderSnapshot.captureStatus, 'captured');
+      assert.equal(fallbackScan.screenReaderSnapshot.captureMethod, 'dom_fallback');
+      assert.equal(fallbackScan.screenReaderSnapshot.diagnostics?.cdpError, 'Simulated CDP disconnect');
+      assert.ok(
+        fallbackScan.screenReaderSnapshot.tree.some(
+          (n) => n.role === 'heading' && n.accessibleName === 'Child Frame Heading',
+        ),
+      );
+
+      // 7. Both CDP and DOM fallback fail -> explicit failed status (never empty success)
+      const failedScan = await runAccessibilityScan({
+        targetUrl: `${base}/non-focusable`,
+        wcagLevel: '2.2-AA',
+        includeScreenReaderSnapshot: true,
+        includeInteractionContracts: false,
+        screenReaderCaptureOptions: {
+          forceFailure: {
+            cdpError: 'Simulated CDP failure',
+            domError: 'Simulated DOM evaluation failure',
+          },
+        },
+      });
+      assert.equal(failedScan.screenReaderSnapshot.captureStatus, 'failed');
+      assert.equal(failedScan.screenReaderSnapshot.captureMethod, 'none');
+      assert.match(failedScan.screenReaderSnapshot.captureError ?? '', /CDP/i);
+      assert.match(failedScan.screenReaderSnapshot.captureError ?? '', /DOM fallback/i);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

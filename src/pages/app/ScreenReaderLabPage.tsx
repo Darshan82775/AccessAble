@@ -276,6 +276,12 @@ export function ScreenReaderLabPage() {
                       </li>
                     ))}
                   </ul>
+                ) : data?.legacyEmptyTree ? (
+                  <EmptyState
+                    icon={AudioWaveform}
+                    title="Tree nodes unavailable on earlier snapshot"
+                    description="This assessment was captured before computed accessibility tree node persistence was enabled. Structural summaries are still shown in Landmarks, Headings, and Focus Order tabs—run a new assessment to inspect the full tree."
+                  />
                 ) : (
                   <EmptyState
                     icon={AudioWaveform}

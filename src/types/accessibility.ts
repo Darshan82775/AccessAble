@@ -192,6 +192,7 @@ export interface ScreenReaderSnapshot {
   status?: 'ready' | 'pending' | 'disabled' | 'failed';
   assessmentStatus?: AssessmentStatus;
   includeScreenReaderSnapshot?: boolean;
+  legacyEmptyTree?: boolean;
   capturedAt: string | null;
   pageUrl: string;
   errorMessage?: string | null;

@@ -169,6 +169,12 @@ export async function executeArchiveAssessmentJob(params: {
           }
 
           if (params.includeScreenReaderSnapshot !== false) {
+            if (scanResult.screenReaderSnapshot.captureStatus === 'failed') {
+              throw new Error(
+                scanResult.screenReaderSnapshot.captureError ||
+                  'Archive screen reader snapshot capture failed in both CDP and DOM fallback.',
+              );
+            }
             const { error: srErr } = await db.from('screen_reader_results').insert({
               assessment_id: params.assessmentId,
               user_id: params.userId,

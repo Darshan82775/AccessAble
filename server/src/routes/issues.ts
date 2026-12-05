@@ -214,18 +214,28 @@ issuesRouter.get('/assessments/:id/screen-reader-snapshot', requireAuth, async (
     if (error) throw new HttpError(500, 'SERVER_ERROR', error.message);
 
     if (data) {
+      const tree = Array.isArray(data.tree_snapshot) ? data.tree_snapshot : [];
+      const landmarks = Array.isArray(data.landmarks) ? data.landmarks : [];
+      const headings = Array.isArray(data.headings) ? data.headings : [];
+      const focusOrder = Array.isArray(data.focus_order) ? data.focus_order : [];
+      const liveRegions = Array.isArray(data.live_regions) ? data.live_regions : [];
+      const legacyEmptyTree =
+        tree.length === 0 &&
+        (landmarks.length > 0 || headings.length > 0 || focusOrder.length > 0 || liveRegions.length > 0);
+
       res.json({
         assessmentId: data.assessment_id,
         status: 'ready',
         assessmentStatus: assessment.status,
         includeScreenReaderSnapshot: true,
+        legacyEmptyTree,
         capturedAt: data.captured_at,
         pageUrl: data.page_url,
-        tree: data.tree_snapshot ?? [],
-        landmarks: data.landmarks ?? [],
-        headings: data.headings ?? [],
-        focusOrder: data.focus_order ?? [],
-        liveRegions: data.live_regions ?? [],
+        tree,
+        landmarks,
+        headings,
+        focusOrder,
+        liveRegions,
         errorMessage: null,
       });
       return;

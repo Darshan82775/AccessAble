@@ -99,6 +99,12 @@ export async function executeAssessmentJob(params: {
         }
 
         if (params.includeScreenReaderSnapshot) {
+          if (scanResult.screenReaderSnapshot.captureStatus === 'failed') {
+            throw new Error(
+              scanResult.screenReaderSnapshot.captureError ||
+                'Screen reader snapshot capture failed in both CDP and DOM fallback.',
+            );
+          }
           const { error: srErr } = await db.from('screen_reader_results').insert({
             assessment_id: params.assessmentId,
             user_id: params.userId,

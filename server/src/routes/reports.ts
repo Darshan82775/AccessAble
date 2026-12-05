@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { isShuttingDown } from '../lib/heavyJobController.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { HttpError } from '../middleware/errorHandler.ts';
@@ -198,6 +199,13 @@ reportsRouter.get('/:assessmentId/export', async (req: AuthenticatedRequest, res
     };
 
     if (format === 'pdf') {
+      if (isShuttingDown()) {
+        throw new HttpError(
+          503,
+          'SERVER_SHUTTING_DOWN',
+          'Server is shutting down and cannot render PDF reports.',
+        );
+      }
       const pdfBuffer = await generateAuditReportPdf(reportPayload);
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Length', String(pdfBuffer.length));

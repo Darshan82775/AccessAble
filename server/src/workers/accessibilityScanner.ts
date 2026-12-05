@@ -1,9 +1,21 @@
 import './playwrightEnv.ts';
+import type { ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { chromium, type Browser, type BrowserContext, type LaunchOptions, type Page } from 'playwright';
 import AxeBuilder from '@axe-core/playwright';
 import { serverEnv } from '../config/env.ts';
+import {
+  formatMemoryForLog,
+  getMemoryDiagnostics,
+  isShuttingDown,
+  registerActiveAbort,
+  registerActiveBrowser,
+  ShutdownRejectedError,
+  throwIfShuttingDown,
+  unregisterActiveBrowser,
+  withHeavyJobLock,
+} from '../lib/heavyJobController.ts';
 import { computeIssuePriority } from '../lib/prioritisation.ts';
 import {
   runInteractionContracts,
@@ -90,25 +102,13 @@ const CONTAINER_CHROMIUM_ARGS = [
   '--mute-audio',
 ];
 
-let browserLockTail: Promise<void> = Promise.resolve();
-
 /**
  * Serializes headless Chromium launches across scans, verification runs,
- * PDF generation, and health probes so 512 MB RAM containers never spawn
- * concurrent browser instances.
+ * PDF generation, and health probes via the global single-slot heavy-job lock
+ * so 512 MB RAM containers never spawn concurrent browser or build instances.
  */
 export async function withAuditBrowserLock<T>(task: () => Promise<T>): Promise<T> {
-  const prev = browserLockTail;
-  let release!: () => void;
-  browserLockTail = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await prev;
-  try {
-    return await task();
-  } finally {
-    release();
-  }
+  return withHeavyJobLock({ type: 'browser_task' }, task);
 }
 
 function findBundledHeadlessShellInDir(browsersDir: string): string | undefined {
@@ -216,29 +216,140 @@ export function getChromiumLaunchOptions(executablePath?: string): LaunchOptions
   };
 }
 
+function getChildProcessSafely(browser: Browser): ChildProcess | null {
+  try {
+    const candidate = browser as Browser & { process?: () => ChildProcess | null };
+    return typeof candidate.process === 'function' ? (candidate.process() ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function terminateProcessTreeSafely(proc: ChildProcess, label: string): Promise<boolean> {
+  const pid = proc.pid;
+  if (typeof pid !== 'number' || pid <= 0 || proc.exitCode !== null) {
+    return false;
+  }
+
+  const sendSignalToGroupOrPid = (sig: NodeJS.Signals): boolean => {
+    // On Linux (Render Docker), Playwright launches Chromium detached; signaling -pid reaps child renderers too.
+    if (process.platform !== 'win32' && pid > 1) {
+      try {
+        process.kill(-pid, sig);
+        return true;
+      } catch {
+        // Fallback to direct pid if process is not a process-group leader
+      }
+    }
+    proc.kill(sig);
+    return true;
+  };
+
+  let terminated = false;
+  try {
+    terminated = sendSignalToGroupOrPid('SIGTERM');
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`${label} browser_sigterm_failed pid=${pid} error="${msg}"`);
+  }
+
+  await new Promise<void>((resolve) => {
+    if (proc.exitCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 250);
+    proc.once?.('exit', () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+
+  if (proc.exitCode === null) {
+    try {
+      terminated = sendSignalToGroupOrPid('SIGKILL');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`${label} browser_sigkill_failed pid=${pid} error="${msg}"`);
+    }
+  }
+
+  return terminated;
+}
+
+export interface BrowserCleanupOutcome {
+  closedCleanly: boolean;
+  forceKilled: boolean;
+}
+
 export async function closeBrowserSafely(
   browser: Browser | null | undefined,
   context?: BrowserContext | null,
   page?: Page | null,
-): Promise<void> {
+  options?: { closeTimeoutMs?: number; label?: string },
+): Promise<BrowserCleanupOutcome> {
+  const label = options?.label ?? '[browser-cleanup]';
+  const closeTimeoutMs = options?.closeTimeoutMs ?? 5000;
+
   if (page) {
-    await page.close().catch(() => undefined);
+    await page.close().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`${label} page_close_error error="${msg}"`);
+    });
   }
   if (context) {
-    await context.close().catch(() => undefined);
+    await context.close().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn(`${label} context_close_error error="${msg}"`);
+    });
   }
-  if (!browser) return;
+  if (!browser) {
+    return { closedCleanly: true, forceKilled: false };
+  }
 
+  unregisterActiveBrowser(browser);
+  const childProc = getChildProcessSafely(browser);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+
   try {
-    await Promise.race([
-      browser.close().catch(() => undefined),
-      new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          resolve();
-        }, 5000);
-      }),
-    ]);
+    const closePromise = Promise.resolve()
+      .then(() => browser.close())
+      .then(() => true)
+      .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`${label} browser_close_error error="${msg}"`);
+        return false;
+      });
+
+    const timeoutPromise = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        resolve(false);
+      }, Math.max(25, closeTimeoutMs));
+    });
+
+    const closedWithoutTimeout = await Promise.race([closePromise, timeoutPromise]);
+
+    if (!timedOut) {
+      console.log(
+        `${label} browser_cleanup closedCleanly=${closedWithoutTimeout} forceKilled=false ${formatMemoryForLog()}`,
+      );
+      return { closedCleanly: closedWithoutTimeout, forceKilled: false };
+    }
+
+    let forceKilled = false;
+    if (childProc) {
+      forceKilled = await terminateProcessTreeSafely(childProc, label);
+    }
+    console.warn(
+      `${label} browser_cleanup_timeout timeoutMs=${closeTimeoutMs} pid=${childProc?.pid ?? 'none'} forceKilled=${forceKilled} ${formatMemoryForLog()}`,
+    );
+    return { closedCleanly: false, forceKilled };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`${label} unexpected_cleanup_error error="${msg}"`);
+    return { closedCleanly: false, forceKilled: false };
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -287,7 +398,15 @@ export async function checkPlaywrightWorkerStatus(options?: {
     return inFlightHealthProbe;
   }
 
-  inFlightHealthProbe = withAuditBrowserLock(async () => {
+  if (isShuttingDown()) {
+    return {
+      status: 'unreachable',
+      diagnostic: 'Server is shutting down.',
+      executablePath,
+    };
+  }
+
+  inFlightHealthProbe = withHeavyJobLock({ type: 'health_probe' }, async () => {
     let browser: Browser | null = null;
     let context: BrowserContext | null = null;
     let page: Page | null = null;
@@ -296,6 +415,9 @@ export async function checkPlaywrightWorkerStatus(options?: {
     try {
       const probePromise = (async (): Promise<PlaywrightWorkerHealthResult> => {
         browser = await chromium.launch(getChromiumLaunchOptions(executablePath));
+        registerActiveBrowser(browser, async () => {
+          await closeBrowserSafely(browser, context, page, { closeTimeoutMs: 1500, label: '[health-probe]' });
+        });
         const version = browser.version();
         context = await browser.newContext();
         page = await context.newPage();
@@ -306,6 +428,7 @@ export async function checkPlaywrightWorkerStatus(options?: {
           browserVersion: version,
         };
       })();
+      probePromise.catch(() => undefined);
 
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
@@ -551,7 +674,7 @@ function formatScanTargetForLog(rawUrl: string): string {
 }
 
 function getRssMb(): number {
-  return Math.round(process.memoryUsage().rss / (1024 * 1024));
+  return getMemoryDiagnostics().rssMB;
 }
 
 async function runStageWithTimeout<T>(
@@ -596,10 +719,16 @@ export async function runAccessibilityScan(options: {
   const lockWaitStartedAt = Date.now();
 
   console.log(
-    `${logPrefix} queued target=${safeTarget} wcag=${options.wcagLevel} navTimeoutMs=${navigationTimeoutMs} overallTimeoutMs=${overallTimeoutMs} rssMB=${getRssMb()}`,
+    `${logPrefix} queued target=${safeTarget} wcag=${options.wcagLevel} navTimeoutMs=${navigationTimeoutMs} overallTimeoutMs=${overallTimeoutMs} ${formatMemoryForLog()}`,
   );
 
-  return withAuditBrowserLock(async () => {
+  return withHeavyJobLock(
+    {
+      type: 'url_assessment',
+      id: options.assessmentId,
+      label: safeTarget,
+    },
+    async () => {
     const startedAt = Date.now();
     const lockWaitMs = startedAt - lockWaitStartedAt;
     let browser: Browser | null = null;
@@ -613,25 +742,33 @@ export async function runAccessibilityScan(options: {
       abortReject = reject;
     });
     abortPromise.catch(() => undefined);
+    const unregisterAbort = registerActiveAbort(() => {
+      abortReject?.(new ShutdownRejectedError(`Scan aborted during "${currentStage}" due to shutdown.`));
+    });
 
     const remainingBudgetMs = () => Math.max(250, overallTimeoutMs - (Date.now() - startedAt));
     const logStage = (stage: string, details = '') => {
       const suffix = details ? ` ${details}` : '';
       console.log(
-        `${logPrefix} stage=${stage} elapsedMs=${Date.now() - startedAt} rssMB=${getRssMb()}${suffix}`,
+        `${logPrefix} stage=${stage} elapsedMs=${Date.now() - startedAt} ${formatMemoryForLog()}${suffix}`,
       );
     };
 
     logStage('lock_acquired', `lockWaitMs=${lockWaitMs} target=${safeTarget}`);
 
     const executeScan = async (): Promise<ScanExecutionResult> => {
+      throwIfShuttingDown(currentStage);
       const executablePath = resolveChromiumExecutablePath();
       const launchedBrowser = await launchAuditBrowser();
-      if (timedOut) {
-        await launchedBrowser.close().catch(() => undefined);
+      if (timedOut || isShuttingDown()) {
+        await closeBrowserSafely(launchedBrowser, undefined, undefined, { label: logPrefix });
+        if (isShuttingDown()) throw new ShutdownRejectedError();
         throw new Error(`Accessibility scan timed out after ${overallTimeoutMs}ms for ${options.targetUrl}`);
       }
       browser = launchedBrowser;
+      registerActiveBrowser(browser, async () => {
+        await closeBrowserSafely(browser, context, page, { closeTimeoutMs: 1500, label: logPrefix });
+      });
       const browserVersion = browser.version();
       let failedRequests = 0;
 
@@ -668,6 +805,7 @@ export async function runAccessibilityScan(options: {
       });
 
       currentStage = 'navigation';
+      throwIfShuttingDown(currentStage);
       const navBudgetMs = Math.min(navigationTimeoutMs, remainingBudgetMs());
       logStage('navigation_started', `target=${safeTarget} timeoutMs=${navBudgetMs}`);
 
@@ -768,6 +906,7 @@ export async function runAccessibilityScan(options: {
       );
 
       currentStage = 'axe_core';
+      throwIfShuttingDown(currentStage);
       const axeBudgetMs = Math.min(25000, remainingBudgetMs());
       logStage('axe_started', `budgetMs=${axeBudgetMs}`);
       const axeResults = await runStageWithTimeout(
@@ -822,6 +961,7 @@ export async function runAccessibilityScan(options: {
       });
 
       currentStage = 'screen_reader_snapshot';
+      throwIfShuttingDown(currentStage);
       const screenReaderSnapshot =
         options.includeScreenReaderSnapshot === false
           ? {
@@ -845,6 +985,7 @@ export async function runAccessibilityScan(options: {
       );
 
       currentStage = 'interaction_contracts';
+      throwIfShuttingDown(currentStage);
       const contractActionTimeoutMs = Math.min(2500, stepTimeoutMs);
       const interactionContracts =
         options.includeInteractionContracts === false
@@ -928,9 +1069,10 @@ export async function runAccessibilityScan(options: {
 
       return await Promise.race([scanPromise, deadlinePromise]);
     } finally {
+      unregisterAbort();
       if (deadlineTimer) clearTimeout(deadlineTimer);
       currentStage = 'closing';
-      await closeBrowserSafely(browser, context, page);
+      await closeBrowserSafely(browser, context, page, { label: logPrefix });
       logStage('browser_closed');
     }
   });

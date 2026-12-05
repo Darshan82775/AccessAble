@@ -1,3 +1,9 @@
+import { randomUUID } from 'node:crypto';
+import fsSync from 'node:fs';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import type { NextFunction, Request, Response } from 'express';
 import { Router } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
@@ -7,6 +13,11 @@ import {
   getInstallationAccessToken,
   resolveBranchHeadSha,
 } from '../lib/githubApp.ts';
+import {
+  isShuttingDown,
+  registerTempPath,
+  removePathSafely,
+} from '../lib/heavyJobController.ts';
 import {
   findOrCreateArchiveProject,
   findOrCreateGitHubProject,
@@ -25,11 +36,108 @@ assessmentsRouter.use(requireAuth);
 
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
 const ALLOWED_ARCHIVE_EXT = ['.zip', '.tar.gz', '.tgz'];
+export const UPLOAD_STAGING_DIR = path.join(os.tmpdir(), 'accessable-upload-staging');
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: MAX_ARCHIVE_BYTES, files: 1 },
-});
+interface UploadTrackedRequest extends AuthenticatedRequest {
+  _stagedUploadPath?: string;
+  _handedOffToArchiveJob?: boolean;
+}
+
+export function createArchiveUploadMiddleware(maxBytes = MAX_ARCHIVE_BYTES) {
+  const diskMulter = multer({
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        try {
+          fsSync.mkdirSync(UPLOAD_STAGING_DIR, { recursive: true, mode: 0o700 });
+          cb(null, UPLOAD_STAGING_DIR);
+        } catch (err) {
+          cb(
+            err instanceof Error ? err : new Error('Failed to prepare staging directory.'),
+            UPLOAD_STAGING_DIR,
+          );
+        }
+      },
+      filename: (req, file, cb) => {
+        const safeName = file.originalname.replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+        const filename = `${Date.now()}-${randomUUID()}-${safeName}`;
+        const fullPath = path.join(UPLOAD_STAGING_DIR, filename);
+        (req as UploadTrackedRequest)._stagedUploadPath = fullPath;
+        registerTempPath(fullPath);
+        cb(null, filename);
+      },
+    }),
+    limits: { fileSize: maxBytes, files: 1 },
+  });
+
+  const singleUpload = diskMulter.single('archive');
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    const trackedReq = req as UploadTrackedRequest;
+    let clientAborted = false;
+    let cleanupInFlight: Promise<boolean> | null = null;
+
+    const runStagedCleanup = (tag: string, targetPath?: string): Promise<boolean> => {
+      const p = targetPath ?? trackedReq._stagedUploadPath ?? req.file?.path;
+      if (!p || trackedReq._handedOffToArchiveJob) return Promise.resolve(true);
+      if (!cleanupInFlight) {
+        cleanupInFlight = removePathSafely(p, tag).finally(() => {
+          cleanupInFlight = null;
+        });
+      }
+      return cleanupInFlight;
+    };
+
+    const cleanupOnPrematureClose = () => {
+      clientAborted = true;
+      void runStagedCleanup('[assessments-upload-abort]');
+    };
+
+    const onResClose = () => {
+      if (!res.writableFinished) {
+        cleanupOnPrematureClose();
+      }
+    };
+
+    req.once('aborted', cleanupOnPrematureClose);
+    res.once('close', onResClose);
+
+    singleUpload(req, res, async (err?: unknown) => {
+      const stagedPath = trackedReq._stagedUploadPath || req.file?.path;
+      if (err) {
+        req.removeListener('aborted', cleanupOnPrematureClose);
+        res.removeListener('close', onResClose);
+        await runStagedCleanup('[assessments-upload-error]', stagedPath);
+        if (err instanceof multer.MulterError) {
+          if (err.code === 'LIMIT_FILE_SIZE') {
+            next(
+              new HttpError(
+                413,
+                'VALIDATION_ERROR',
+                `Archive exceeds maximum upload size (${Math.round(maxBytes / (1024 * 1024))} MB).`,
+              ),
+            );
+            return;
+          }
+          next(new HttpError(422, 'VALIDATION_ERROR', err.message));
+          return;
+        }
+        next(err);
+        return;
+      }
+
+      if (clientAborted || res.writableEnded) {
+        req.removeListener('aborted', cleanupOnPrematureClose);
+        res.removeListener('close', onResClose);
+        await runStagedCleanup('[assessments-upload-closed]', stagedPath);
+        return;
+      }
+
+      next();
+    });
+  };
+}
+
+const handleArchiveUpload = createArchiveUploadMiddleware();
 
 const createUrlOrGithubSchema = z.discriminatedUnion('sourceType', [
   z.object({
@@ -144,6 +252,13 @@ assessmentsRouter.get('/:id', async (req: AuthenticatedRequest, res, next) => {
 
 assessmentsRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
   try {
+    if (isShuttingDown()) {
+      throw new HttpError(
+        503,
+        'SERVER_SHUTTING_DOWN',
+        'Server is shutting down and cannot accept new assessments. Please retry shortly.',
+      );
+    }
     const body = createUrlOrGithubSchema.parse(req.body);
     const db = getSupabaseServiceClient()!;
     const userId = req.userId!;
@@ -311,11 +426,26 @@ assessmentsRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
 
 assessmentsRouter.post(
   '/upload',
-  upload.single('archive'),
+  handleArchiveUpload,
   async (req: AuthenticatedRequest, res, next) => {
+    const trackedReq = req as UploadTrackedRequest;
+    const uploadedPath = req.file?.path ?? trackedReq._stagedUploadPath;
+    let handedOffToJob = false;
+    if (uploadedPath) {
+      registerTempPath(uploadedPath);
+    }
+
     try {
+      if (isShuttingDown()) {
+        throw new HttpError(
+          503,
+          'SERVER_SHUTTING_DOWN',
+          'Server is shutting down and cannot accept new archive uploads. Please retry shortly.',
+        );
+      }
+
       const file = req.file;
-      if (!file) {
+      if (!file || !file.path) {
         throw new HttpError(422, 'VALIDATION_ERROR', 'No source-code archive uploaded.');
       }
 
@@ -340,9 +470,15 @@ assessmentsRouter.post(
       const userId = req.userId!;
       const storagePath = `${userId}/${Date.now()}-${file.originalname.replace(/[^A-Za-z0-9._-]/g, '_')}`;
 
+      // Stream from disk-backed temp file via fs.openAsBlob rather than holding 50 MB in RAM
+      const uploadBody =
+        typeof fsSync.openAsBlob === 'function'
+          ? await fsSync.openAsBlob(file.path, { type: file.mimetype || 'application/zip' })
+          : await fs.readFile(file.path);
+
       const { error: uploadErr } = await db.storage
         .from('project-archives')
-        .upload(storagePath, file.buffer, {
+        .upload(storagePath, uploadBody, {
           contentType: file.mimetype || 'application/zip',
           upsert: false,
         });
@@ -377,11 +513,13 @@ assessmentsRouter.post(
       }
 
       if (lower.endsWith('.zip')) {
+        handedOffToJob = true;
+        trackedReq._handedOffToArchiveJob = true;
         void executeArchiveAssessmentJob({
           assessmentId: assessment.id as string,
           projectId: project.id,
           userId,
-          zipBuffer: new Uint8Array(file.buffer),
+          zipFilePath: file.path,
           archiveLabel: file.originalname,
           wcagLevel: meta.wcagLevel,
         });
@@ -400,6 +538,10 @@ assessmentsRouter.post(
       });
     } catch (err) {
       next(err);
+    } finally {
+      if (uploadedPath && !handedOffToJob) {
+        await removePathSafely(uploadedPath, '[assessments-upload]');
+      }
     }
   },
 );

@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
+import { isShuttingDown } from '../lib/heavyJobController.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { HttpError } from '../middleware/errorHandler.ts';
@@ -54,6 +55,13 @@ verificationRouter.get('/', async (req: AuthenticatedRequest, res, next) => {
 
 verificationRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
   try {
+    if (isShuttingDown()) {
+      throw new HttpError(
+        503,
+        'SERVER_SHUTTING_DOWN',
+        'Server is shutting down and cannot run verification checks.',
+      );
+    }
     const body = triggerSchema.parse(req.body);
     const { id, report } = await executePersistedVerificationRun({
       userId: req.userId!,

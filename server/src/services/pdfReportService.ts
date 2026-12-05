@@ -1,7 +1,11 @@
 import {
+  formatMemoryForLog,
+  registerActiveBrowser,
+  withHeavyJobLock,
+} from '../lib/heavyJobController.ts';
+import {
   closeBrowserSafely,
   launchAuditBrowser,
-  withAuditBrowserLock,
 } from '../workers/accessibilityScanner.ts';
 
 export interface PdfProjectData {
@@ -831,46 +835,62 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
 
 export async function generateAuditReportPdf(payload: AuditReportPayload): Promise<Buffer> {
   const html = buildAuditReportHtml(payload);
+  const logPrefix = `[pdf-report:${payload.assessment.id}]`;
 
-  return withAuditBrowserLock(async () => {
-    let browser: Awaited<ReturnType<typeof launchAuditBrowser>> | null = null;
-    let page: Awaited<ReturnType<Awaited<ReturnType<typeof launchAuditBrowser>>['newPage']>> | null = null;
+  return withHeavyJobLock(
+    {
+      type: 'pdf_report',
+      id: payload.assessment.id,
+      label: payload.project.name,
+    },
+    async () => {
+      const startedAt = Date.now();
+      let browser: Awaited<ReturnType<typeof launchAuditBrowser>> | null = null;
+      let page: Awaited<ReturnType<Awaited<ReturnType<typeof launchAuditBrowser>>['newPage']>> | null = null;
 
-    try {
-      browser = await launchAuditBrowser();
-      page = await browser.newPage();
-      page.setDefaultTimeout(20000);
-      await page.setContent(html, { waitUntil: 'load' });
+      try {
+        console.log(`${logPrefix} started ${formatMemoryForLog()}`);
+        browser = await launchAuditBrowser();
+        registerActiveBrowser(browser, async () => {
+          await closeBrowserSafely(browser, undefined, page, { closeTimeoutMs: 1500, label: logPrefix });
+        });
+        page = await browser.newPage();
+        page.setDefaultTimeout(20000);
+        await page.setContent(html, { waitUntil: 'load' });
 
-      const headerTemplate = `
+        const headerTemplate = `
       <div style="width:100%;font-size:8px;font-family:sans-serif;color:#64748B;padding:0 14mm;display:flex;justify-content:space-between;border-bottom:1px solid #E2E8F0;padding-bottom:3px;">
         <span>AccessAble Accessibility Audit — ${escapeHtml(payload.project.name)}</span>
         <span>WCAG ${escapeHtml(payload.assessment.wcag_level)} · ${escapeHtml(payload.assessment.id.slice(0, 8))}</span>
       </div>`;
 
-      const footerTemplate = `
+        const footerTemplate = `
       <div style="width:100%;font-size:8px;font-family:sans-serif;color:#64748B;padding:0 14mm;display:flex;justify-content:space-between;border-top:1px solid #E2E8F0;padding-top:3px;">
         <span>Generated ${escapeHtml(formatDateTime(payload.exportedAt))} · Automated findings &amp; AI guidance require manual verification</span>
         <span>Page <span class="pageNumber"></span> of <span class="totalPages"></span></span>
       </div>`;
 
-      const pdfBytes = await page.pdf({
-        format: 'A4',
-        printBackground: true,
-        displayHeaderFooter: true,
-        headerTemplate,
-        footerTemplate,
-        margin: {
-          top: '18mm',
-          bottom: '18mm',
-          left: '14mm',
-          right: '14mm',
-        },
-      });
+        const pdfBytes = await page.pdf({
+          format: 'A4',
+          printBackground: true,
+          displayHeaderFooter: true,
+          headerTemplate,
+          footerTemplate,
+          margin: {
+            top: '18mm',
+            bottom: '18mm',
+            left: '14mm',
+            right: '14mm',
+          },
+        });
 
-      return Buffer.from(pdfBytes);
-    } finally {
-      await closeBrowserSafely(browser, undefined, page);
-    }
-  });
+        console.log(
+          `${logPrefix} completed bytes=${pdfBytes.byteLength} durationMs=${Date.now() - startedAt} ${formatMemoryForLog()}`,
+        );
+        return Buffer.from(pdfBytes);
+      } finally {
+        await closeBrowserSafely(browser, undefined, page, { label: logPrefix });
+      }
+    },
+  );
 }

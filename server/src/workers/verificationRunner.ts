@@ -5,11 +5,18 @@ import {
   extractZipSafely,
   findProjectRoot,
   inspectExtractedProject,
-  removeDirSafe,
   resolveSafeInside,
   runIsolatedBuild,
   startEphemeralStaticServer,
 } from '../lib/archiveSandbox.ts';
+import {
+  formatMemoryForLog,
+  registerActiveBrowser,
+  registerTempPath,
+  removePathSafely,
+  throwIfShuttingDown,
+  withHeavyJobLock,
+} from '../lib/heavyJobController.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
 import {
   closeBrowserSafely,
@@ -170,12 +177,19 @@ export async function runVerificationOnLocalWorkspace(params: {
     const pageErrors: string[] = [];
     let tabFocusMoved = false;
 
+    throwIfShuttingDown('verification_keyboard');
     await withAuditBrowserLock(async () => {
       let browser: Awaited<ReturnType<typeof launchAuditBrowser>> | null = null;
       let page: Awaited<ReturnType<Awaited<ReturnType<typeof launchAuditBrowser>>['newPage']>> | null = null;
 
       try {
         browser = await launchAuditBrowser();
+        registerActiveBrowser(browser, async () => {
+          await closeBrowserSafely(browser, undefined, page, {
+            closeTimeoutMs: 1500,
+            label: '[verification-keyboard]',
+          });
+        });
         page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
         page.on('pageerror', (err) => pageErrors.push(err.message));
         await page.goto(staticServer!.url, { waitUntil: 'domcontentloaded', timeout: 15000 });
@@ -278,110 +292,129 @@ export async function executePersistedVerificationRun(params: {
     throw new Error('Supabase client is not configured.');
   }
 
-  const [{ data: assessment }, { data: proposal }, { data: baselineIssues }] = await Promise.all([
-    db
-      .from('assessments')
-      .select('*')
-      .eq('id', params.assessmentId)
-      .eq('user_id', params.userId)
-      .single(),
-    db
-      .from('repair_proposals')
-      .select('*')
-      .eq('id', params.repairProposalId)
-      .eq('user_id', params.userId)
-      .single(),
-    db
-      .from('issues')
-      .select('id, rule_id, selector')
-      .eq('assessment_id', params.assessmentId)
-      .eq('user_id', params.userId),
-  ]);
+  return withHeavyJobLock(
+    {
+      type: 'verification',
+      id: params.repairProposalId,
+      label: params.assessmentId,
+    },
+    async () => {
+      const startedAt = Date.now();
+      const logPrefix = `[verification:${params.repairProposalId}]`;
+      console.log(`${logPrefix} started assessment=${params.assessmentId} ${formatMemoryForLog()}`);
 
-  if (!assessment || !proposal) {
-    throw new Error('Assessment or repair proposal not found.');
-  }
+      const [{ data: assessment }, { data: proposal }, { data: baselineIssues }] = await Promise.all([
+        db
+          .from('assessments')
+          .select('*')
+          .eq('id', params.assessmentId)
+          .eq('user_id', params.userId)
+          .single(),
+        db
+          .from('repair_proposals')
+          .select('*')
+          .eq('id', params.repairProposalId)
+          .eq('user_id', params.userId)
+          .single(),
+        db
+          .from('issues')
+          .select('id, rule_id, selector')
+          .eq('assessment_id', params.assessmentId)
+          .eq('user_id', params.userId),
+      ]);
 
-  if (proposal.lifecycle_status !== 'APPROVED' && proposal.lifecycle_status !== 'APPLIED') {
-    throw new Error('Only APPROVED repair proposals may be applied and verified.');
-  }
+      if (!assessment || !proposal) {
+        throw new Error('Assessment or repair proposal not found.');
+      }
 
-  if (!assessment.archive_storage_path) {
-    throw new Error('Verification requires a source-code archive assessment.');
-  }
+      if (proposal.lifecycle_status !== 'APPROVED' && proposal.lifecycle_status !== 'APPLIED') {
+        throw new Error('Only APPROVED repair proposals may be applied and verified.');
+      }
 
-  const { data: archiveBlob, error: downloadErr } = await db.storage
-    .from('project-archives')
-    .download(assessment.archive_storage_path as string);
+      if (!assessment.archive_storage_path) {
+        throw new Error('Verification requires a source-code archive assessment.');
+      }
 
-  if (downloadErr || !archiveBlob) {
-    throw new Error(`Unable to download project archive: ${downloadErr?.message ?? 'missing'}`);
-  }
+      const { data: archiveBlob, error: downloadErr } = await db.storage
+        .from('project-archives')
+        .download(assessment.archive_storage_path as string);
 
-  const zipBytes = new Uint8Array(await archiveBlob.arrayBuffer());
-  const tempDir = await createIsolatedTempDir('accessable-verify-');
+      if (downloadErr || !archiveBlob) {
+        throw new Error(`Unable to download project archive: ${downloadErr?.message ?? 'missing'}`);
+      }
 
-  try {
-    await extractZipSafely(zipBytes, tempDir);
-    const projectRoot = await findProjectRoot(tempDir);
+      let zipBytes: Uint8Array | undefined = new Uint8Array(await archiveBlob.arrayBuffer());
+      const tempDir = await createIsolatedTempDir('accessable-verify-');
+      registerTempPath(tempDir);
 
-    const targetIssue = (baselineIssues ?? []).find((i) => i.id === proposal.issue_id);
-    const report = await runVerificationOnLocalWorkspace({
-      projectRoot,
-      filePath: proposal.file_path as string,
-      proposedSource: proposal.proposed_source as string,
-      targetRuleId: (targetIssue?.rule_id as string) ?? 'unknown',
-      targetSelector: (targetIssue?.selector as string) ?? 'document',
-      baselineRuleIds: (baselineIssues ?? []).map((i) => i.rule_id as string),
-      wcagLevel: assessment.wcag_level as WcagTarget,
-    });
+      try {
+        await extractZipSafely(zipBytes, tempDir);
+        zipBytes = undefined;
+        const projectRoot = await findProjectRoot(tempDir);
 
-    const { data: savedRun, error: saveErr } = await db
-      .from('verification_runs')
-      .insert({
-        assessment_id: params.assessmentId,
-        proposal_id: params.repairProposalId,
-        user_id: params.userId,
-        build_status: report.buildStatus,
-        outcome: report.outcome,
-        checks: report.checks,
-        failure_details: report.failureDetails ?? null,
-        completed_at: new Date().toISOString(),
-      })
-      .select('id')
-      .single();
+        const targetIssue = (baselineIssues ?? []).find((i) => i.id === proposal.issue_id);
+        const report = await runVerificationOnLocalWorkspace({
+          projectRoot,
+          filePath: proposal.file_path as string,
+          proposedSource: proposal.proposed_source as string,
+          targetRuleId: (targetIssue?.rule_id as string) ?? 'unknown',
+          targetSelector: (targetIssue?.selector as string) ?? 'document',
+          baselineRuleIds: (baselineIssues ?? []).map((i) => i.rule_id as string),
+          wcagLevel: assessment.wcag_level as WcagTarget,
+        });
 
-    if (saveErr || !savedRun) {
-      throw new Error(`Failed to persist verification run: ${saveErr?.message ?? 'unknown'}`);
-    }
+        const { data: savedRun, error: saveErr } = await db
+          .from('verification_runs')
+          .insert({
+            assessment_id: params.assessmentId,
+            proposal_id: params.repairProposalId,
+            user_id: params.userId,
+            build_status: report.buildStatus,
+            outcome: report.outcome,
+            checks: report.checks,
+            failure_details: report.failureDetails ?? null,
+            completed_at: new Date().toISOString(),
+          })
+          .select('id')
+          .single();
 
-    await db
-      .from('repair_proposals')
-      .update({
-        lifecycle_status:
-          report.outcome === 'fixed_and_verified'
-            ? 'VERIFICATION_PASSED'
-            : 'VERIFICATION_FAILED',
-      })
-      .eq('id', params.repairProposalId);
+        if (saveErr || !savedRun) {
+          throw new Error(`Failed to persist verification run: ${saveErr?.message ?? 'unknown'}`);
+        }
 
-    if (report.outcome === 'fixed_and_verified') {
-      await db
-        .from('issues')
-        .update({ resolution_status: 'verified_resolved' })
-        .eq('id', proposal.issue_id as string);
-    }
+        await db
+          .from('repair_proposals')
+          .update({
+            lifecycle_status:
+              report.outcome === 'fixed_and_verified'
+                ? 'VERIFICATION_PASSED'
+                : 'VERIFICATION_FAILED',
+          })
+          .eq('id', params.repairProposalId);
 
-    await db.from('activity_events').insert({
-      user_id: params.userId,
-      project_id: assessment.project_id,
-      event_type: 'verification',
-      summary: `Verification completed for ${proposal.file_path}: ${report.outcome}`,
-      metadata: { assessmentId: params.assessmentId },
-    });
+        if (report.outcome === 'fixed_and_verified') {
+          await db
+            .from('issues')
+            .update({ resolution_status: 'verified_resolved' })
+            .eq('id', proposal.issue_id as string);
+        }
 
-    return { id: savedRun.id as string, report };
-  } finally {
-    await removeDirSafe(tempDir);
-  }
+        await db.from('activity_events').insert({
+          user_id: params.userId,
+          project_id: assessment.project_id,
+          event_type: 'verification',
+          summary: `Verification completed for ${proposal.file_path}: ${report.outcome}`,
+          metadata: { assessmentId: params.assessmentId },
+        });
+
+        console.log(
+          `${logPrefix} completed outcome=${report.outcome} durationMs=${Date.now() - startedAt} ${formatMemoryForLog()}`,
+        );
+
+        return { id: savedRun.id as string, report };
+      } finally {
+        await removePathSafely(tempDir, logPrefix);
+      }
+    },
+  );
 }

@@ -121,3 +121,99 @@ export async function generateRepairProposalWithGemini(
     };
   }
 }
+
+const suggestedFixSchema = z.object({
+  summary: z.string().min(10),
+  language: z.string().min(1),
+  suggestedCode: z.string().min(3),
+  manualSteps: z.array(z.string().min(4)).min(1),
+  caveats: z.array(z.string().min(4)).min(1),
+});
+
+export interface SuggestedFixResult {
+  ok: boolean;
+  modelName?: string;
+  suggestion?: {
+    summary: string;
+    language: string;
+    originalSnippet: string;
+    suggestedCode: string;
+    manualSteps: string[];
+    caveats: string[];
+    generatedAt: string;
+    isAdvisoryOnly: true;
+  };
+  error?: string;
+}
+
+export async function generateSuggestedFixWithGemini(input: {
+  issueTitle: string;
+  ruleId: string;
+  wcagCriterion: string;
+  severity: string;
+  selector: string;
+  domSnippet: string;
+  pageUrl?: string;
+  guidance?: string;
+}): Promise<SuggestedFixResult> {
+  const prompt = [
+    'You are an accessibility remediation advisor for AccessAble.',
+    'This assessment scanned a live URL without source-repository write access.',
+    'Generate a clean, copyable suggested HTML/JSX fix snippet and concise manual application steps for the developer.',
+    'Clearly note any runtime or design caveats. Do NOT claim the fix has been verified or deployed.',
+    '',
+    `Issue Title: ${input.issueTitle}`,
+    `Rule ID: ${input.ruleId}`,
+    `WCAG Criterion: ${input.wcagCriterion} (${input.severity})`,
+    `Target Selector: ${input.selector}`,
+    input.pageUrl ? `Page URL: ${input.pageUrl}` : '',
+    input.guidance ? `Developer Guidance: ${input.guidance}` : '',
+    'Captured DOM Snippet:',
+    input.domSnippet.slice(0, 3000),
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const res = await callGeminiStructuredJson({
+    prompt,
+    temperature: 0.2,
+    responseSchema: {
+      type: 'OBJECT',
+      properties: {
+        summary: { type: 'STRING' },
+        language: { type: 'STRING' },
+        suggestedCode: { type: 'STRING' },
+        manualSteps: { type: 'ARRAY', items: { type: 'STRING' } },
+        caveats: { type: 'ARRAY', items: { type: 'STRING' } },
+      },
+      required: ['summary', 'language', 'suggestedCode', 'manualSteps', 'caveats'],
+    },
+  });
+
+  if (!res.ok || !res.rawText) {
+    return { ok: false, error: res.error };
+  }
+
+  try {
+    const parsed = suggestedFixSchema.parse(JSON.parse(res.rawText));
+    return {
+      ok: true,
+      modelName: res.modelName,
+      suggestion: {
+        summary: parsed.summary,
+        language: parsed.language,
+        originalSnippet: input.domSnippet,
+        suggestedCode: parsed.suggestedCode,
+        manualSteps: parsed.manualSteps,
+        caveats: parsed.caveats,
+        generatedAt: new Date().toISOString(),
+        isAdvisoryOnly: true,
+      },
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to parse Gemini suggested fix.',
+    };
+  }
+}

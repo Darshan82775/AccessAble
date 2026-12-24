@@ -1,6 +1,10 @@
 import { apiRequest } from './apiClient';
 import type { ApiResponse } from '@/types/api';
-import type { RepairProposal, ScreenReaderSnapshot } from '@/types/accessibility';
+import type {
+  RepairProposal,
+  ScreenReaderSnapshot,
+  SuggestedFixGuidance,
+} from '@/types/accessibility';
 
 export const screenReaderService = {
   getSnapshot(assessmentId: string): Promise<ApiResponse<ScreenReaderSnapshot>> {
@@ -27,6 +31,19 @@ export const repairsService = {
     });
   },
 
+  suggestFix(payload: {
+    issueId: string;
+    guidance?: string;
+  }): Promise<ApiResponse<{ issueId: string; suggestedFix: SuggestedFixGuidance }>> {
+    return apiRequest<{ issueId: string; suggestedFix: SuggestedFixGuidance }>(
+      '/api/v1/repairs/suggest',
+      {
+        method: 'POST',
+        body: payload,
+      },
+    );
+  },
+
   approve(proposalId: string): Promise<ApiResponse<RepairProposal>> {
     return apiRequest<RepairProposal>(
       `/api/v1/repairs/${encodeURIComponent(proposalId)}/approve`,
@@ -45,6 +62,19 @@ export const repairsService = {
     return apiRequest<RepairProposal>(
       `/api/v1/repairs/${encodeURIComponent(proposalId)}/request-revision`,
       { method: 'POST', body: { guidance } },
+    );
+  },
+
+  applyToBranch(proposalId: string): Promise<
+    ApiResponse<{
+      branchName: string;
+      commitSha?: string;
+      lifecycleStatus: string;
+    }>
+  > {
+    return apiRequest(
+      `/api/v1/repairs/${encodeURIComponent(proposalId)}/apply-branch`,
+      { method: 'POST' },
     );
   },
 

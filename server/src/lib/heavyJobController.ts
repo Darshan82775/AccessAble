@@ -105,6 +105,14 @@ export function getHeavyJobStats(): {
   };
 }
 
+export function getActiveHeavyJobIds(): Set<string> {
+  const ids = new Set<string>();
+  if (activeJob?.id) {
+    ids.add(activeJob.id);
+  }
+  return ids;
+}
+
 export function registerActiveBrowser(
   browser: Browser,
   closeFn: () => Promise<void>,

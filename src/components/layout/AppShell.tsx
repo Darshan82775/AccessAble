@@ -3,6 +3,7 @@ import { AppSidebar } from './AppSidebar';
 import { AppTopbar } from './AppTopbar';
 import { RouteAnnouncer } from './RouteAnnouncer';
 import { ToastRegion } from '@/components/ui/ToastRegion';
+import { VisionSimulatorSvgDefs } from '@/components/VisionSimulatorFilters';
 
 export function AppShell() {
   return (
@@ -12,6 +13,7 @@ export function AppShell() {
       </a>
 
       <RouteAnnouncer />
+      <VisionSimulatorSvgDefs />
       <AppSidebar />
 
       <div className="flex min-w-0 flex-1 flex-col">

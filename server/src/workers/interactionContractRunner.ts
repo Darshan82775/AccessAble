@@ -5,6 +5,8 @@ export type InteractionComponentType =
   | 'dropdown_menu'
   | 'dynamic_form'
   | 'expandable_section'
+  | 'interactive_button'
+  | 'navigation_menu'
   | 'dynamic_status_message';
 
 export interface ContractStepTrace {
@@ -837,4 +839,498 @@ export async function runInteractionContracts(
     ),
   );
   return results;
+}
+
+export interface DiscoveredInteractiveElement {
+  selector: string;
+  tag: string;
+  role: string;
+  accessibleName: string;
+  componentTypeGuess: InteractionComponentType;
+  visible: boolean;
+}
+
+export interface UserDirectedInteractionSpec {
+  name: string;
+  componentType: InteractionComponentType;
+  selector: string;
+  action: 'keyboard_activate' | 'click' | 'escape';
+  expectedBehavior: string;
+  expectedTargetSelector?: string;
+}
+
+export async function discoverInteractiveElements(
+  page: Page,
+): Promise<DiscoveredInteractiveElement[]> {
+  return page.evaluate(() => {
+    const candidates = Array.from(
+      document.querySelectorAll(
+        'button, a[href], summary, [role="button"], [role="menuitem"], [role="tab"], [aria-expanded], [aria-haspopup], input:not([type="hidden"]), select, textarea, dialog, [role="dialog"], nav a',
+      ),
+    );
+    const out: DiscoveredInteractiveElement[] = [];
+    const seen = new Set<string>();
+
+    const buildSelector = (el: Element): string => {
+      if (el.id && /^[A-Za-z_][A-Za-z0-9_-]*$/.test(el.id)) {
+        return `#${el.id}`;
+      }
+      const ariaLabel = el.getAttribute('aria-label');
+      const tag = el.tagName.toLowerCase();
+      if (ariaLabel && !ariaLabel.includes('"')) {
+        return `${tag}[aria-label="${ariaLabel}"]`;
+      }
+      const parts: string[] = [];
+      let cur: Element | null = el;
+      let depth = 0;
+      while (cur && cur.nodeType === 1 && cur !== document.body && depth < 4) {
+        const curTag = cur.tagName.toLowerCase();
+        const siblings = Array.from(cur.parentElement?.children ?? []).filter(
+          (s) => s.tagName === cur!.tagName,
+        );
+        const idx = siblings.indexOf(cur) + 1;
+        parts.unshift(siblings.length > 1 ? `${curTag}:nth-of-type(${idx})` : curTag);
+        cur = cur.parentElement;
+        depth += 1;
+      }
+      return parts.join(' > ') || tag;
+    };
+
+    for (const el of candidates) {
+      if (out.length >= 45) break;
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      const visible =
+        style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        rect.width > 0 &&
+        rect.height > 0;
+      if (!visible) continue;
+
+      const selector = buildSelector(el);
+      if (seen.has(selector)) continue;
+      seen.add(selector);
+
+      const tag = el.tagName.toLowerCase();
+      const role = el.getAttribute('role') || tag;
+      const accessibleName = (
+        el.getAttribute('aria-label') ||
+        el.textContent?.trim() ||
+        el.getAttribute('title') ||
+        el.getAttribute('placeholder') ||
+        ''
+      )
+        .replace(/\s+/g, ' ')
+        .slice(0, 80);
+
+      let componentTypeGuess: InteractionComponentType = 'interactive_button';
+      if (role === 'dialog' || tag === 'dialog' || el.getAttribute('aria-haspopup') === 'dialog') {
+        componentTypeGuess = 'modal_dialog';
+      } else if (
+        el.getAttribute('aria-haspopup') === 'menu' ||
+        el.getAttribute('aria-haspopup') === 'listbox' ||
+        role === 'menuitem'
+      ) {
+        componentTypeGuess = 'dropdown_menu';
+      } else if (tag === 'summary' || el.hasAttribute('aria-expanded')) {
+        componentTypeGuess = 'expandable_section';
+      } else if (tag === 'input' || tag === 'select' || tag === 'textarea') {
+        componentTypeGuess = 'dynamic_form';
+      } else if (el.closest('nav') || tag === 'a') {
+        componentTypeGuess = 'navigation_menu';
+      }
+
+      out.push({
+        selector,
+        tag,
+        role,
+        accessibleName: accessibleName || '(unlabelled)',
+        componentTypeGuess,
+        visible,
+      });
+    }
+    return out;
+  });
+}
+
+export async function executeUserDirectedInteractionTest(
+  page: Page,
+  spec: UserDirectedInteractionSpec,
+  actionTimeoutMs = 3000,
+): Promise<InteractionContractExecutionResult> {
+  const base = {
+    componentType: spec.componentType,
+    contractName: spec.name,
+    initialState: `Selected element "${spec.selector}" on loaded page`,
+    userAction: `${spec.action === 'click' ? 'Pointer click' : spec.action === 'escape' ? 'Escape key press' : 'Keyboard focus + Enter/Space activation'} on ${spec.selector}`,
+    expectedTransition: spec.expectedBehavior,
+    expectedFocus: 'Element accepts focus with visible focus indicator; overlay closes/restores focus on Escape',
+    expectedFeedback: spec.expectedTargetSelector
+      ? `Target "${spec.expectedTargetSelector}" or ARIA/DOM state updates cleanly`
+      : 'Programmatic ARIA state or visible UI reflects activation',
+  };
+
+  const locator = page.locator(spec.selector).first();
+  const matchCount = await locator.count();
+  if (matchCount === 0) {
+    return {
+      ...base,
+      status: 'inconclusive',
+      observedBehavior: `Selector "${spec.selector}" matched 0 elements on the current page.`,
+      evidence: {
+        selector: spec.selector,
+        steps: [
+          {
+            step: 'Locate target selector in DOM',
+            passed: false,
+            detail: 'Element not present in DOM.',
+          },
+        ],
+      },
+    };
+  }
+
+  const visible = await locator.isVisible().catch(() => false);
+  if (!visible) {
+    return {
+      ...base,
+      status: 'inconclusive',
+      observedBehavior: `Selector "${spec.selector}" exists in DOM but is currently hidden.`,
+      evidence: {
+        selector: spec.selector,
+        steps: [
+          {
+            step: 'Verify target element visibility',
+            passed: false,
+            detail: 'Target element is not visible.',
+          },
+        ],
+      },
+    };
+  }
+
+  const steps: ContractStepTrace[] = [
+    { step: 'Target element located and visible', passed: true, detail: spec.selector },
+  ];
+
+  // Step 1: Test keyboard focusability & visible focus indicator
+  const beforeStyle = await locator.evaluate((el) => {
+    const cs = window.getComputedStyle(el);
+    return { outline: `${cs.outlineStyle} ${cs.outlineWidth}`, boxShadow: cs.boxShadow };
+  });
+
+  await locator.focus().catch(() => undefined);
+  const focusResult = await locator.evaluate((el) => {
+    const active = document.activeElement;
+    const cs = window.getComputedStyle(el);
+    const hasTabStop = el instanceof HTMLElement ? el.tabIndex >= 0 : false;
+    return {
+      isFocused: Boolean(active && (active === el || el.contains(active))),
+      activeTag: active?.tagName ?? 'BODY',
+      hasTabStop,
+      outline: `${cs.outlineStyle} ${cs.outlineWidth}`,
+      boxShadow: cs.boxShadow,
+    };
+  });
+
+  const focusIndicatorChanged =
+    focusResult.outline !== beforeStyle.outline ||
+    focusResult.boxShadow !== beforeStyle.boxShadow ||
+    !focusResult.outline.startsWith('none');
+
+  steps.push({
+    step: 'Element receives keyboard focus',
+    passed: focusResult.isFocused,
+    detail: focusResult.isFocused
+      ? `Focused (tabIndex>=0: ${focusResult.hasTabStop}, activeElement=${focusResult.activeTag})`
+      : `Focus stayed on ${focusResult.activeTag}`,
+  });
+
+  steps.push({
+    step: 'Focus visibility style detectable',
+    passed: focusIndicatorChanged,
+    detail: `outline=${focusResult.outline}`,
+  });
+
+  // Step 2: Capture pre-action state & perform interaction
+  const preState = await page.evaluate(
+    ({ sel, targetSel }) => {
+      const el = document.querySelector(sel);
+      const target = targetSel ? document.querySelector(targetSel) : null;
+      const targetStyle = target ? window.getComputedStyle(target) : null;
+      return {
+        url: window.location.href,
+        ariaExpanded: el?.getAttribute('aria-expanded') ?? null,
+        ariaPressed: el?.getAttribute('aria-pressed') ?? null,
+        ariaSelected: el?.getAttribute('aria-selected') ?? null,
+        openAttr: el?.hasAttribute('open') ?? false,
+        dialogCount: document.querySelectorAll('[role="dialog"], dialog[open]').length,
+        bodyLen: document.body?.innerText.length ?? 0,
+        targetVisible: Boolean(
+          targetStyle && targetStyle.display !== 'none' && targetStyle.visibility !== 'hidden',
+        ),
+      };
+    },
+    { sel: spec.selector, targetSel: spec.expectedTargetSelector },
+  );
+
+  if (spec.action === 'click') {
+    await locator.click({ timeout: actionTimeoutMs }).catch(() => undefined);
+  } else if (spec.action === 'escape') {
+    await page.keyboard.press('Escape').catch(() => undefined);
+  } else {
+    const tag = await locator.evaluate((el) => el.tagName.toLowerCase());
+    await page.keyboard.press(tag === 'a' ? 'Enter' : 'Enter').catch(() => undefined);
+  }
+  await page.waitForTimeout(250);
+
+  const postState = await page.evaluate(
+    ({ sel, targetSel }) => {
+      const el = document.querySelector(sel);
+      const target = targetSel ? document.querySelector(targetSel) : null;
+      const targetStyle = target ? window.getComputedStyle(target) : null;
+      return {
+        url: window.location.href,
+        ariaExpanded: el?.getAttribute('aria-expanded') ?? null,
+        ariaPressed: el?.getAttribute('aria-pressed') ?? null,
+        ariaSelected: el?.getAttribute('aria-selected') ?? null,
+        openAttr: el?.hasAttribute('open') ?? false,
+        dialogCount: document.querySelectorAll('[role="dialog"], dialog[open]').length,
+        bodyLen: document.body?.innerText.length ?? 0,
+        targetVisible: Boolean(
+          targetStyle && targetStyle.display !== 'none' && targetStyle.visibility !== 'hidden',
+        ),
+        activeTag: document.activeElement?.tagName ?? 'BODY',
+      };
+    },
+    { sel: spec.selector, targetSel: spec.expectedTargetSelector },
+  );
+
+  const stateChanged =
+    postState.url !== preState.url ||
+    postState.ariaExpanded !== preState.ariaExpanded ||
+    postState.ariaPressed !== preState.ariaPressed ||
+    postState.ariaSelected !== preState.ariaSelected ||
+    postState.openAttr !== preState.openAttr ||
+    postState.dialogCount !== preState.dialogCount ||
+    Math.abs(postState.bodyLen - preState.bodyLen) > 10 ||
+    (spec.expectedTargetSelector ? postState.targetVisible !== preState.targetVisible : false);
+
+  steps.push({
+    step: `Action triggered expected state/ARIA/navigation change`,
+    passed: spec.expectedTargetSelector ? postState.targetVisible : stateChanged,
+    detail: `urlChanged=${postState.url !== preState.url}, ariaExpanded=${preState.ariaExpanded}->${postState.ariaExpanded}, dialogs=${preState.dialogCount}->${postState.dialogCount}, targetVisible=${postState.targetVisible}`,
+  });
+
+  if (spec.componentType === 'modal_dialog' || spec.componentType === 'dropdown_menu') {
+    await page.keyboard.press('Escape').catch(() => undefined);
+    await page.waitForTimeout(200);
+    const afterEscape = await page.evaluate(
+      ({ sel }) => {
+        const el = document.querySelector(sel);
+        const active = document.activeElement;
+        return {
+          ariaExpanded: el?.getAttribute('aria-expanded') ?? null,
+          dialogCount: document.querySelectorAll('[role="dialog"], dialog[open]').length,
+          focusRestored: Boolean(el && active && (active === el || el.contains(active))),
+        };
+      },
+      { sel: spec.selector },
+    );
+    const escapeOk =
+      afterEscape.dialogCount <= preState.dialogCount &&
+      afterEscape.ariaExpanded === preState.ariaExpanded;
+    steps.push({
+      step: 'Escape dismisses overlay / restores initial state cleanly',
+      passed: escapeOk,
+      detail: `dialogsAfterEsc=${afterEscape.dialogCount}, ariaExpanded=${afterEscape.ariaExpanded}, focusRestored=${afterEscape.focusRestored}`,
+    });
+  }
+
+  const allPassed = steps.every((s) => s.passed);
+  const status = !focusResult.isFocused || !steps[steps.length - 1].passed ? 'fail' : allPassed ? 'pass' : 'fail';
+
+  return {
+    ...base,
+    status,
+    observedBehavior:
+      status === 'pass'
+        ? `User-directed test passed: ${spec.selector} accepted focus and verified state transition (${spec.expectedBehavior}).`
+        : `User-directed test failed: ${steps.filter((s) => !s.passed).map((s) => s.step).join('; ')}.`,
+    evidence: {
+      selector: spec.selector,
+      steps,
+    },
+  };
+}
+
+export interface UserJourneyStepInput {
+  stepDescription: string;
+  selector: string;
+  action: 'keyboard_activate' | 'click' | 'type' | 'press_escape';
+  inputText?: string;
+  expectedBehavior: string;
+  expectedSelector?: string;
+}
+
+export interface UserJourneyStepResult {
+  stepNumber: number;
+  stepDescription: string;
+  expectedBehavior: string;
+  actualBehavior: string;
+  accessibilityBarriers: string[];
+  status: 'pass' | 'fail' | 'inconclusive';
+}
+
+export async function executeUserJourneyTest(
+  page: Page,
+  params: {
+    journeyName: string;
+    steps: UserJourneyStepInput[];
+  },
+): Promise<{
+  overallStatus: 'pass' | 'fail' | 'inconclusive';
+  observedBehavior: string;
+  stepResults: UserJourneyStepResult[];
+  evidenceSteps: ContractStepTrace[];
+  disclaimer: string;
+}> {
+  const stepResults: UserJourneyStepResult[] = [];
+  const evidenceSteps: ContractStepTrace[] = [];
+
+  for (let i = 0; i < params.steps.length; i += 1) {
+    const step = params.steps[i];
+    const stepNum = i + 1;
+    const barriers: string[] = [];
+
+    const locator = page.locator(step.selector).first();
+    const count = await locator.count().catch(() => 0);
+    if (count === 0) {
+      stepResults.push({
+        stepNumber: stepNum,
+        stepDescription: step.stepDescription,
+        expectedBehavior: step.expectedBehavior,
+        actualBehavior: `Element matching selector "${step.selector}" was not found in the DOM.`,
+        accessibilityBarriers: ['Missing or unrendered target control prevents step completion.'],
+        status: 'inconclusive',
+      });
+      evidenceSteps.push({
+        step: `Step ${stepNum}: ${step.stepDescription}`,
+        passed: false,
+        detail: `Selector not found: ${step.selector}`,
+      });
+      break;
+    }
+
+    const visible = await locator.isVisible().catch(() => false);
+    if (!visible) {
+      stepResults.push({
+        stepNumber: stepNum,
+        stepDescription: step.stepDescription,
+        expectedBehavior: step.expectedBehavior,
+        actualBehavior: `Target "${step.selector}" exists in DOM but is hidden.`,
+        accessibilityBarriers: ['Target control is invisible / off-screen.'],
+        status: 'fail',
+      });
+      evidenceSteps.push({
+        step: `Step ${stepNum}: ${step.stepDescription}`,
+        passed: false,
+        detail: `Element hidden: ${step.selector}`,
+      });
+      break;
+    }
+
+    await locator.focus().catch(() => undefined);
+    const meta = await locator.evaluate((el) => {
+      const active = document.activeElement;
+      const focused = Boolean(active && (active === el || el.contains(active)));
+      const accessibleName = (
+        el.getAttribute('aria-label') ||
+        el.textContent?.trim() ||
+        el.getAttribute('placeholder') ||
+        el.getAttribute('title') ||
+        ''
+      ).trim();
+      const cs = window.getComputedStyle(el);
+      const focusVisible =
+        (cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth || '0') > 0) ||
+        Boolean(cs.boxShadow && cs.boxShadow !== 'none');
+      return { focused, hasName: accessibleName.length > 0, accessibleName, focusVisible };
+    });
+
+    if (!meta.focused) barriers.push('Control does not accept keyboard focus.');
+    if (!meta.hasName) barriers.push('Control lacks an accessible name for screen readers.');
+    if (!meta.focusVisible) barriers.push('No visible focus ring detected when focused.');
+
+    if (step.action === 'type') {
+      await locator.fill(step.inputText ?? 'test@example.com', { timeout: 3000 }).catch(() => {
+        barriers.push('Unable to type input into focused field.');
+      });
+    } else if (step.action === 'click') {
+      await locator.click({ timeout: 3000 }).catch(() => {
+        barriers.push('Click activation failed.');
+      });
+    } else if (step.action === 'press_escape') {
+      await page.keyboard.press('Escape').catch(() => undefined);
+    } else {
+      await page.keyboard.press('Enter').catch(() => {
+        barriers.push('Keyboard Enter activation failed.');
+      });
+    }
+
+    await page.waitForTimeout(250);
+
+    let targetVerified = true;
+    let targetDetail = 'Action executed cleanly.';
+    if (step.expectedSelector?.trim()) {
+      const revealed = await page
+        .locator(step.expectedSelector.trim())
+        .first()
+        .isVisible()
+        .catch(() => false);
+      targetVerified = revealed;
+      targetDetail = revealed
+        ? `Expected target "${step.expectedSelector}" is visible.`
+        : `Expected target "${step.expectedSelector}" did not become visible.`;
+      if (!revealed) {
+        barriers.push(targetDetail);
+      }
+    }
+
+    const stepPassed = meta.focused && targetVerified && barriers.length === 0;
+    const status: 'pass' | 'fail' = stepPassed ? 'pass' : 'fail';
+
+    stepResults.push({
+      stepNumber: stepNum,
+      stepDescription: step.stepDescription,
+      expectedBehavior: step.expectedBehavior,
+      actualBehavior: stepPassed
+        ? `Focused cleanly (${meta.accessibleName || step.selector}) and completed action. ${targetDetail}`
+        : `Completed with barriers: ${barriers.join(' ')}`,
+      accessibilityBarriers: barriers,
+      status,
+    });
+
+    evidenceSteps.push({
+      step: `Step ${stepNum}: ${step.stepDescription}`,
+      passed: stepPassed,
+      detail: `${targetDetail}${barriers.length > 0 ? ` Barriers: ${barriers.join('; ')}` : ''}`,
+    });
+  }
+
+  const hasInconclusive = stepResults.some((s) => s.status === 'inconclusive');
+  const hasFail = stepResults.some((s) => s.status === 'fail');
+  const overallStatus = hasInconclusive ? 'inconclusive' : hasFail ? 'fail' : 'pass';
+
+  return {
+    overallStatus,
+    observedBehavior:
+      overallStatus === 'pass'
+        ? `All ${stepResults.length} step(s) in "${params.journeyName}" passed keyboard & ARIA checks.`
+        : `Journey "${params.journeyName}" reported status=${overallStatus} across ${stepResults.length} step(s).`,
+    stepResults,
+    evidenceSteps,
+    disclaimer:
+      'Automated keyboard-journey simulation only; does not represent lived navigation by a real assistive-technology user with a disability.',
+  };
 }

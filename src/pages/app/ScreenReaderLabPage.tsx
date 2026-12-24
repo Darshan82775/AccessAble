@@ -21,9 +21,14 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/Tabs';
 import { useBackendResource } from '@/hooks/useBackendResource';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { cn } from '@/lib/utils';
+import { assessmentsService } from '@/services/assessmentsService';
 import { screenReaderService } from '@/services/repairsService';
 import { useAppState } from '@/state/AppStateContext';
-import type { ScreenReaderNode, ScreenReaderSnapshot } from '@/types/accessibility';
+import type {
+  AssessmentRecord,
+  ScreenReaderNode,
+  ScreenReaderSnapshot,
+} from '@/types/accessibility';
 
 const MANUAL_AT_CHECKLIST = [
   {
@@ -89,6 +94,33 @@ export function ScreenReaderLabPage() {
 
   const snapshot = useBackendResource<ScreenReaderSnapshot>(fetcher);
   const data = snapshot.data;
+
+  const detailFetcher = useCallback(async () => {
+    if (!activeAssessmentId) {
+      return { ok: true as const, data: null as AssessmentRecord | null };
+    }
+    return assessmentsService.getById(activeAssessmentId);
+  }, [activeAssessmentId, contextRevision]);
+  const activeDetail = useBackendResource<AssessmentRecord | null>(
+    detailFetcher,
+    (d) => !d,
+  );
+  const keyboardAudit = activeDetail.data?.keyboardAudit;
+  const keyboardAuditStatus = activeDetail.data?.keyboardAuditStatus;
+  const [speakingNodeId, setSpeakingNodeId] = useState<string | null>(null);
+
+  const handleSpeakNodePreview = (node: ScreenReaderNode) => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(
+      `${node.accessibleName ? `${node.accessibleName}, ` : 'unlabelled '}${node.role}${node.focusable ? ', interactive' : ''}`,
+    );
+    utterance.rate = 1;
+    utterance.onend = () => setSpeakingNodeId(null);
+    utterance.onerror = () => setSpeakingNodeId(null);
+    setSpeakingNodeId(node.id);
+    window.speechSynthesis.speak(utterance);
+  };
 
   useEffect(() => {
     setSelectedNodeId(null);
@@ -326,7 +358,19 @@ export function ScreenReaderLabPage() {
                 </dl>
 
                 <div className="rounded-lg border border-slate-800 bg-[#060913]/80 p-3 text-xs">
-                  <p className="font-semibold text-slate-200">Semantics Preview</p>
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="font-semibold text-slate-200">Spoken Semantics Preview (Web Speech API)</p>
+                    {selectedNode && typeof window !== 'undefined' && 'speechSynthesis' in window && (
+                      <button
+                        type="button"
+                        onClick={() => handleSpeakNodePreview(selectedNode)}
+                        className="inline-flex items-center gap-1 rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 text-[11px] font-medium text-indigo-200 hover:bg-indigo-500/25"
+                      >
+                        <AudioWaveform className="h-3 w-3" aria-hidden="true" />
+                        {speakingNodeId === selectedNode.id ? 'Speaking...' : 'Play Spoken Preview'}
+                      </button>
+                    )}
+                  </div>
                   <p className="mt-1 text-slate-300">
                     {selectedNode ? (
                       <span className="font-mono text-sky-300">
@@ -341,6 +385,9 @@ export function ScreenReaderLabPage() {
                         Example: Before &quot;Button&quot; → After &quot;Add to Cart, button&quot;
                       </span>
                     )}
+                  </p>
+                  <p className="mt-1.5 text-[10px] text-amber-300/80">
+                    Advisory browser synthesis only — not an actual NVDA, JAWS, or VoiceOver screen-reader recording.
                   </p>
                 </div>
               </CardContent>
@@ -420,10 +467,92 @@ export function ScreenReaderLabPage() {
           </Card>
         </TabsContent>
 
-        <TabsContent value="focus">
+        <TabsContent value="focus" className="space-y-4">
+          {!keyboardAudit && keyboardAuditStatus && (
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-sm">Keyboard Interaction Audit Status</CardTitle>
+                    <CardDescription className="text-xs">
+                      {keyboardAuditStatus === 'unsupported_source_only'
+                        ? 'Live keyboard traversal was not run because this archive/repository uses uncompiled UI source without a built bundle (dist/). Static source keyboard rules still ran.'
+                        : keyboardAuditStatus === 'not_run'
+                          ? 'Real keyboard traversal was not run for this assessment (disabled or skipped due to execution budget).'
+                          : 'Keyboard interaction traversal completed.'}
+                    </CardDescription>
+                  </div>
+                  <Badge
+                    tone={
+                      keyboardAuditStatus === 'unsupported_source_only'
+                        ? 'amber'
+                        : 'neutral'
+                    }
+                  >
+                    {keyboardAuditStatus.replace(/_/g, ' ')}
+                  </Badge>
+                </div>
+              </CardHeader>
+            </Card>
+          )}
+          {keyboardAudit && (
+            <Card>
+              <CardHeader>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <CardTitle className="text-sm">Real Keyboard Interaction Recording (Live Tab Traversal)</CardTitle>
+                    <CardDescription className="text-xs">
+                      Actual Playwright Tab / Shift+Tab / Escape traversal sequence and focus-ring visibility check.
+                    </CardDescription>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {keyboardAuditStatus && (
+                      <Badge tone={keyboardAuditStatus === 'completed' ? 'emerald' : 'amber'}>
+                        {keyboardAuditStatus}
+                      </Badge>
+                    )}
+                    <Badge tone={keyboardAudit.keyboardTrapsDetected > 0 ? 'rose' : 'emerald'}>
+                      Traps: {keyboardAudit.keyboardTrapsDetected}
+                    </Badge>
+                    <Badge tone={keyboardAudit.shiftTabVerified ? 'emerald' : 'amber'}>
+                      Shift+Tab: {keyboardAudit.shiftTabVerified ? 'Verified' : 'Unverified'}
+                    </Badge>
+                    <Badge tone={keyboardAudit.missingFocusIndicatorCount > 0 ? 'amber' : 'emerald'}>
+                      No Focus Ring: {keyboardAudit.missingFocusIndicatorCount}
+                    </Badge>
+                  </div>
+                </div>
+              </CardHeader>
+              <CardContent>
+                {keyboardAudit.tabSequence.length > 0 ? (
+                  <ol className="max-h-72 space-y-1.5 overflow-y-auto text-xs">
+                    {keyboardAudit.tabSequence.map((stop) => (
+                      <li
+                        key={stop.step}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-[#060913]/60 px-3 py-2"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-mono text-indigo-300">Tab #{stop.step}</span>
+                          <span className="font-mono text-slate-400">[{stop.role}]</span>
+                          <span className="text-slate-100">{stop.name || '(unlabelled)'}</span>
+                          {!stop.focusVisible && <Badge tone="amber">No focus outline</Badge>}
+                          {!stop.visibleBox && <Badge tone="rose">Hidden focusable</Badge>}
+                          {stop.trapped && <Badge tone="rose">Keyboard trap</Badge>}
+                        </div>
+                        <span className="font-mono text-[11px] text-slate-400">{stop.selector}</span>
+                      </li>
+                    ))}
+                  </ol>
+                ) : (
+                  <p className="text-xs text-slate-400">No Tab stops activated during keyboard traversal recording.</p>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
           <Card>
             <CardHeader>
-              <CardTitle>Focus Inspection &amp; Keyboard Navigation Order</CardTitle>
+              <CardTitle>Focus Inspection &amp; Keyboard Navigation Order (DOM Snapshot)</CardTitle>
               <CardDescription>
                 Traces sequential focusable controls discovered in DOM order.
               </CardDescription>

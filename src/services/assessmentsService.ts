@@ -1,6 +1,10 @@
 import { apiRequest } from './apiClient';
 import type { ApiResponse } from '@/types/api';
-import type { AssessmentRecord, AssessmentSourceType } from '@/types/accessibility';
+import type {
+  AssessmentRecord,
+  AssessmentSourceType,
+  ScanScheduleRecord,
+} from '@/types/accessibility';
 
 export interface CreateUrlAssessmentPayload {
   sourceType: 'url';
@@ -11,6 +15,20 @@ export interface CreateUrlAssessmentPayload {
   includeKeyboardAudit: boolean;
   includeScreenReaderSnapshot: boolean;
   viewportPreset: 'desktop' | 'mobile' | 'both';
+  crawlConfig?: {
+    maxPages: number;
+    crawlDepth: number;
+    respectRobotsTxt: boolean;
+  };
+  authConfig?: {
+    loginUrl?: string;
+    username: string;
+    password: string;
+    usernameSelector?: string;
+    passwordSelector?: string;
+    submitSelector?: string;
+    successIndicator?: string;
+  };
 }
 
 export interface CreateGitHubAssessmentPayload {
@@ -89,6 +107,37 @@ export const assessmentsService = {
       {
         method: 'DELETE',
       },
+    );
+  },
+
+  listSchedules(): Promise<ApiResponse<ScanScheduleRecord[]>> {
+    return apiRequest<ScanScheduleRecord[]>('/api/v1/assessments/schedules');
+  },
+
+  createSchedule(payload: {
+    projectName: string;
+    targetUrl: string;
+    wcagLevel: '2.1-AA' | '2.2-AA' | '2.2-AAA';
+    frequency: 'daily' | 'weekly';
+    alertEmail?: string;
+  }): Promise<ApiResponse<ScanScheduleRecord>> {
+    return apiRequest<ScanScheduleRecord>('/api/v1/assessments/schedules', {
+      method: 'POST',
+      body: payload,
+    });
+  },
+
+  triggerSchedule(scheduleId: string) {
+    return apiRequest<{ assessmentId: string; status: string; alertNote: string }>(
+      `/api/v1/assessments/schedules/${encodeURIComponent(scheduleId)}/trigger`,
+      { method: 'POST' },
+    );
+  },
+
+  deleteSchedule(scheduleId: string) {
+    return apiRequest<{ deleted: boolean }>(
+      `/api/v1/assessments/schedules/${encodeURIComponent(scheduleId)}`,
+      { method: 'DELETE' },
     );
   },
 };

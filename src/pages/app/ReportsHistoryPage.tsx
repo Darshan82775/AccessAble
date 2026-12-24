@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Download, FileBarChart2, FileText, GitCompare, History } from 'lucide-react';
 import { PageTransition } from '@/components/motion/MotionPrimitives';
+import { ScanCoverageCard } from '@/components/ScanCoverageCard';
 import { AssessmentContextBar } from '@/components/layout/AssessmentContextBar';
 import { PageHeader } from '@/components/layout/PageHeader';
 import {
@@ -20,6 +21,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/Select';
+import { Input } from '@/components/ui/Input';
 import { Skeleton } from '@/components/ui/Skeleton';
 import { isArrayEmpty, useBackendResource } from '@/hooks/useBackendResource';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
@@ -33,6 +35,8 @@ import type {
   AssessmentComparison,
   AssessmentRecord,
   RepairProposal,
+  ResearchEvaluationMetrics,
+  ScanScheduleRecord,
   VerificationRun,
 } from '@/types/accessibility';
 
@@ -60,6 +64,17 @@ export function ReportsHistoryPage() {
   }, [activeProjectId]);
   const assessments = useBackendResource<AssessmentRecord[]>(assessFetcher, isArrayEmpty);
 
+  const activeDetailFetcher = useCallback(async () => {
+    if (!activeAssessmentId) {
+      return { ok: true as const, data: null as AssessmentRecord | null };
+    }
+    return assessmentsService.getById(activeAssessmentId);
+  }, [activeAssessmentId]);
+  const activeDetail = useBackendResource<AssessmentRecord | null>(
+    activeDetailFetcher,
+    (d) => !d,
+  );
+
   const repairsFetcher = useCallback(async () => {
     if (!activeAssessmentId) {
       return { ok: true as const, data: [] as RepairProposal[] };
@@ -75,6 +90,20 @@ export function ReportsHistoryPage() {
     return verificationService.listRuns(activeAssessmentId);
   }, [activeAssessmentId]);
   const verifications = useBackendResource<VerificationRun[]>(verificationsFetcher, isArrayEmpty);
+
+  const evalFetcher = useCallback(async () => reportsService.getResearchEvaluation(), []);
+  const evaluationResource = useBackendResource<ResearchEvaluationMetrics>(evalFetcher);
+
+  const schedulesFetcher = useCallback(async () => assessmentsService.listSchedules(), []);
+  const schedulesResource = useBackendResource<ScanScheduleRecord[]>(
+    schedulesFetcher,
+    isArrayEmpty,
+  );
+  const [schedProjectName, setSchedProjectName] = useState('');
+  const [schedTargetUrl, setSchedTargetUrl] = useState('');
+  const [schedFrequency, setSchedFrequency] = useState<'daily' | 'weekly'>('weekly');
+  const [schedAlertEmail, setSchedAlertEmail] = useState('');
+  const [creatingSchedule, setCreatingSchedule] = useState(false);
 
   useEffect(() => {
     const validIds = new Set((assessments.data ?? []).map((a) => a.id));
@@ -218,6 +247,14 @@ export function ReportsHistoryPage() {
       />
 
       <AssessmentContextBar />
+
+      {activeDetail.data?.scanCoverage && (
+        <ScanCoverageCard
+          coverage={activeDetail.data.scanCoverage}
+          frameworkDetected={activeDetail.data.frameworkDetected}
+          issueCount={activeDetail.data.issueCount ?? 0}
+        />
+      )}
 
       {(assessments.status === 'not_configured' || assessments.status === 'error') && (
         <BackendNotice
@@ -474,6 +511,259 @@ export function ReportsHistoryPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Section 5: Research Evaluation & Before-After Comparison Metrics */}
+      {evaluationResource.data && (
+        <Card>
+          <CardHeader>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <CardTitle>Research Evaluation &amp; Comparison Framework</CardTitle>
+                <CardDescription>
+                  {evaluationResource.data.dataSourceNote}
+                </CardDescription>
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  const blob = new Blob([JSON.stringify(evaluationResource.data, null, 2)], {
+                    type: 'application/json',
+                  });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  a.download = `accessable-research-evaluation-${new Date().toISOString().slice(0, 10)}.json`;
+                  a.click();
+                  URL.revokeObjectURL(url);
+                }}
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                Export Evaluation Metrics
+              </Button>
+            </div>
+          </CardHeader>
+          <CardContent className="space-y-4 text-xs">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <p className="text-[11px] text-slate-400">Issues (Unique / Raw)</p>
+                <p className="mt-1 text-base font-semibold text-slate-100">
+                  {evaluationResource.data.counts.issuesNormalizedUnique} /{' '}
+                  {evaluationResource.data.counts.issuesRawStored}
+                </p>
+                <p className="text-[10px] text-emerald-300">
+                  -{evaluationResource.data.counts.duplicateIssuesMergedPct}% duplicate noise
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <p className="text-[11px] text-slate-400">AI Insights Deduplication</p>
+                <p className="mt-1 text-base font-semibold text-slate-100">
+                  {evaluationResource.data.counts.aiInsightsUniqueSignatures} unique
+                </p>
+                <p className="text-[10px] text-indigo-300">
+                  -{evaluationResource.data.counts.duplicateInsightsReducedPct}% duplicate insights
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <p className="text-[11px] text-slate-400">Repair Acceptance Rate</p>
+                <p className="mt-1 text-base font-semibold text-slate-100">
+                  {evaluationResource.data.counts.repairAcceptanceRatePct !== null
+                    ? `${evaluationResource.data.counts.repairAcceptanceRatePct}%`
+                    : 'No decisions yet'}
+                </p>
+                <p className="text-[10px] text-slate-400">
+                  {evaluationResource.data.counts.repairDecisionsApproved} approved ·{' '}
+                  {evaluationResource.data.counts.repairDecisionsRejected} rejected
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <p className="text-[11px] text-slate-400">Verification Success / Regressions</p>
+                <p className="mt-1 text-base font-semibold text-slate-100">
+                  {evaluationResource.data.counts.verificationSuccessRatePct !== null
+                    ? `${evaluationResource.data.counts.verificationSuccessRatePct}%`
+                    : 'Not run'}
+                </p>
+                <p className="text-[10px] text-slate-400">
+                  {evaluationResource.data.counts.regressionsIntroducedCount} regression(s) · FP:{' '}
+                  {evaluationResource.data.counts.falsePositiveRatePct !== null
+                    ? `${evaluationResource.data.counts.falsePositiveRatePct}%`
+                    : 'Unlabeled'}
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <p className="text-[11px] text-slate-400">Scan Coverage &amp; Speed</p>
+                <p className="mt-1 text-base font-semibold text-slate-100">
+                  {evaluationResource.data.counts.pagesScannedTotal} page(s)
+                </p>
+                <p className="text-[10px] text-slate-400">
+                  Avg time:{' '}
+                  {evaluationResource.data.counts.avgAssessmentDurationMs !== null
+                    ? `${(evaluationResource.data.counts.avgAssessmentDurationMs / 1000).toFixed(1)}s`
+                    : 'N/A'}{' '}
+                  · SR nodes avg:{' '}
+                  {evaluationResource.data.counts.screenReaderAvgTreeNodes ?? 'N/A'}
+                </p>
+              </div>
+            </div>
+
+            {evaluationResource.data.beforeAfterComparisons.length > 0 && (
+              <div>
+                <p className="mb-2 font-semibold text-slate-200">
+                  Before-and-After Project Remediation Comparison
+                </p>
+                <ul className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/50 px-3">
+                  {evaluationResource.data.beforeAfterComparisons.map((cmp) => (
+                    <li key={cmp.projectId} className="flex flex-wrap items-center justify-between gap-2 py-2">
+                      <span className="font-medium text-slate-100">{cmp.projectName}</span>
+                      <span className="text-slate-300">
+                        Baseline: <strong>{cmp.baselineIssuesCount}</strong> → Latest:{' '}
+                        <strong>{cmp.latestIssuesCount}</strong> ({cmp.resolvedCount} resolved,{' '}
+                        <span className="text-emerald-300">{cmp.netReductionPct}% delta</span>)
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
+      {/* Manual Monitoring Presets (Manual Trigger Only — no automatic background cron / email delivery) */}
+      <Card>
+        <CardHeader>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <CardTitle>Manual Monitoring Presets</CardTitle>
+              <CardDescription>
+                Save reusable monitoring targets and trigger accessibility runs on demand.
+              </CardDescription>
+            </div>
+            <Badge tone="amber">Manual Trigger Only · No Auto-Cron or Email Alerts</Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-4 text-xs">
+          <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
+            <strong>Execution Notice:</strong> Frequency labels (&quot;Daily&quot; / &quot;Weekly&quot;) record your intended review cadence only. Render Free instances sleep between requests, so automatic background scheduling and email alerts are not operational — use <strong>Run Now</strong> to queue an immediate assessment.
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+            <Input
+              value={schedProjectName}
+              onChange={(e) => setSchedProjectName(e.target.value)}
+              placeholder="Project Name"
+              aria-label="Monitoring preset project name"
+            />
+            <Input
+              value={schedTargetUrl}
+              onChange={(e) => setSchedTargetUrl(e.target.value)}
+              placeholder="https://example.org"
+              aria-label="Monitoring preset target URL"
+            />
+            <Select
+              value={schedFrequency}
+              onValueChange={(v) => setSchedFrequency(v as 'daily' | 'weekly')}
+            >
+              <SelectTrigger aria-label="Intended cadence label (manual trigger)">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="daily">Daily cadence label (manual trigger)</SelectItem>
+                <SelectItem value="weekly">Weekly cadence label (manual trigger)</SelectItem>
+              </SelectContent>
+            </Select>
+            <Input
+              value={schedAlertEmail}
+              onChange={(e) => setSchedAlertEmail(e.target.value)}
+              placeholder="Notification email note (inactive)"
+              aria-label="Notification email preference note (inactive)"
+            />
+            <Button
+              size="sm"
+              loading={creatingSchedule}
+              disabled={!schedProjectName.trim() || !schedTargetUrl.trim()}
+              onClick={async () => {
+                setCreatingSchedule(true);
+                try {
+                  const res = await assessmentsService.createSchedule({
+                    projectName: schedProjectName.trim(),
+                    targetUrl: schedTargetUrl.trim(),
+                    wcagLevel: '2.2-AA',
+                    frequency: schedFrequency,
+                    alertEmail: schedAlertEmail.trim() || undefined,
+                  });
+                  if (!res.ok) {
+                    pushToast({
+                      title: 'Preset save failed',
+                      description: res.error?.message,
+                      variant: 'error',
+                    });
+                    return;
+                  }
+                  setSchedProjectName('');
+                  setSchedTargetUrl('');
+                  setSchedAlertEmail('');
+                  pushToast({ title: 'Manual monitoring preset saved', variant: 'success' });
+                  await schedulesResource.reload();
+                } finally {
+                  setCreatingSchedule(false);
+                }
+              }}
+            >
+              Save Monitoring Preset
+            </Button>
+          </div>
+
+          {schedulesResource.data && schedulesResource.data.length > 0 && (
+            <ul className="divide-y divide-slate-800 rounded-lg border border-slate-800 bg-slate-950/50 px-3">
+              {schedulesResource.data.map((sched) => (
+                <li key={sched.id} className="flex flex-wrap items-center justify-between gap-2 py-2.5">
+                  <div>
+                    <p className="font-semibold text-slate-100">
+                      {sched.projectName}{' '}
+                      <Badge tone="indigo" className="ml-1">
+                        {sched.frequency} (manual trigger)
+                      </Badge>
+                    </p>
+                    <p className="font-mono text-[11px] text-slate-400">
+                      {sched.targetUrl}
+                      {sched.alertEmail ? ` · Email note: ${sched.alertEmail} (not sent automatically)` : ''}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={async () => {
+                        const res = await assessmentsService.triggerSchedule(sched.id);
+                        if (res.ok && res.data) {
+                          pushToast({
+                            title: 'Manual preset scan queued',
+                            description: res.data.alertNote,
+                            variant: 'success',
+                          });
+                          await assessments.reload();
+                        }
+                      }}
+                    >
+                      Run Now
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={async () => {
+                        await assessmentsService.deleteSchedule(sched.id);
+                        await schedulesResource.reload();
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </CardContent>
+      </Card>
 
       <DeleteAssessmentDialog
         assessment={deleteTarget}

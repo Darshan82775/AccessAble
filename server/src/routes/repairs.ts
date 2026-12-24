@@ -5,21 +5,88 @@ import {
   createIsolatedTempDir,
   extractZipSafely,
   findProjectRoot,
-  removeDirSafe,
+  locateIssueInSource,
   resolveSafeInside,
 } from '../lib/archiveSandbox.ts';
 import { isGitHubConfigured } from '../config/env.ts';
 import {
   createRepairBranchAndPullRequest,
   getInstallationAccessToken,
+  pushRepairBranchCommit,
 } from '../lib/githubApp.ts';
+import {
+  registerTempPath,
+  removePathSafely,
+  withHeavyJobLock,
+} from '../lib/heavyJobController.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { HttpError } from '../middleware/errorHandler.ts';
-import { generateRepairProposalWithGemini } from '../services/geminiRepairService.ts';
+import {
+  generateRepairProposalWithGemini,
+  generateSuggestedFixWithGemini,
+} from '../services/geminiRepairService.ts';
 
 export const repairsRouter = Router();
 repairsRouter.use(requireAuth);
+
+export function assertProposalVerifiedForGitHubAction(params: {
+  lifecycleStatus: string;
+  decisions: Array<{ decision: string; created_at?: string }>;
+  latestVerification: {
+    build_status?: string | null;
+    outcome?: string | null;
+    checks?: Array<{ status?: string; executionScope?: string }> | null;
+  } | null;
+  actionLabel: 'branch_apply' | 'pull_request';
+}): void {
+  const sortedDecisions = [...params.decisions].sort((a, b) => {
+    const tA = a.created_at ? Date.parse(a.created_at) : 0;
+    const tB = b.created_at ? Date.parse(b.created_at) : 0;
+    return tB - tA;
+  });
+  const latestDecision = sortedDecisions[0];
+  const hasActiveApproval =
+    Boolean(latestDecision && latestDecision.decision === 'APPROVED');
+
+  const actionDesc =
+    params.actionLabel === 'pull_request'
+      ? 'opening a Pull Request'
+      : 'pushing changes to a GitHub working branch';
+
+  if (
+    !hasActiveApproval ||
+    !['VERIFICATION_PASSED', 'APPLIED'].includes(String(params.lifecycleStatus))
+  ) {
+    throw new HttpError(
+      409,
+      'CONFLICT',
+      `Active developer approval and passing isolated verification are required before ${actionDesc}.`,
+    );
+  }
+
+  const v = params.latestVerification;
+  const checks = Array.isArray(v?.checks) ? v.checks : [];
+  const hasFragmentOnlyOrBlockedCheck = checks.some(
+    (c) =>
+      c.executionScope === 'isolated_fragment' ||
+      c.status === 'blocked' ||
+      c.status === 'failed',
+  );
+
+  if (
+    !v ||
+    v.outcome !== 'fixed_and_verified' ||
+    v.build_status !== 'passed' ||
+    hasFragmentOnlyOrBlockedCheck
+  ) {
+    throw new HttpError(
+      409,
+      'CONFLICT',
+      `Genuine compiled/rendered verification checks must execute and succeed (fixed_and_verified) before ${actionDesc}.`,
+    );
+  }
+}
 
 const requestSchema = z.object({
   issueId: z.string().uuid(),
@@ -38,25 +105,55 @@ const revisionSchema = z.object({
 async function loadSourceFileFromAssessmentArchive(
   archiveStoragePath: string,
   filePath: string,
-): Promise<string> {
-  const db = getSupabaseServiceClient()!;
-  const { data: blob, error } = await db.storage
-    .from('project-archives')
-    .download(archiveStoragePath);
+  domSnippet?: string,
+  selector?: string,
+): Promise<{ filePath: string; content: string }> {
+  return withHeavyJobLock(
+    {
+      type: 'archive_assessment',
+      label: `repair-extract:${archiveStoragePath}`,
+    },
+    async () => {
+      const db = getSupabaseServiceClient()!;
+      const { data: blob, error } = await db.storage
+        .from('project-archives')
+        .download(archiveStoragePath);
 
-  if (error || !blob) {
-    throw new HttpError(404, 'NOT_FOUND', 'Project archive unavailable for source extraction.');
-  }
+      if (error || !blob) {
+        throw new HttpError(404, 'NOT_FOUND', 'Project archive unavailable for source extraction.');
+      }
 
-  const tempDir = await createIsolatedTempDir('accessable-src-');
-  try {
-    await extractZipSafely(new Uint8Array(await blob.arrayBuffer()), tempDir);
-    const root = await findProjectRoot(tempDir);
-    const target = resolveSafeInside(root, filePath);
-    return await fs.readFile(target, 'utf8');
-  } finally {
-    await removeDirSafe(tempDir);
-  }
+      const tempDir = await createIsolatedTempDir('accessable-src-');
+      registerTempPath(tempDir);
+      try {
+        let zipBytes: Uint8Array | null = new Uint8Array(await blob.arrayBuffer());
+        await extractZipSafely(zipBytes, tempDir);
+        zipBytes = null;
+        const root = await findProjectRoot(tempDir);
+        try {
+          const target = resolveSafeInside(root, filePath);
+          const content = await fs.readFile(target, 'utf8');
+          return { filePath, content };
+        } catch {
+          if (domSnippet || selector) {
+            const located = await locateIssueInSource(root, domSnippet ?? '', selector ?? '');
+            if (located) {
+              const fallbackTarget = resolveSafeInside(root, located.filePath);
+              const content = await fs.readFile(fallbackTarget, 'utf8');
+              return { filePath: located.filePath, content };
+            }
+          }
+          throw new HttpError(
+            404,
+            'NOT_FOUND',
+            `Source file "${filePath}" could not be resolved inside the assessment archive.`,
+          );
+        }
+      } finally {
+        await removePathSafely(tempDir, '[repairs-extract]');
+      }
+    },
+  );
 }
 
 repairsRouter.get('/', async (req: AuthenticatedRequest, res, next) => {
@@ -164,15 +261,19 @@ repairsRouter.post('/request', async (req: AuthenticatedRequest, res, next) => {
       throw new HttpError(
         422,
         'VALIDATION_ERROR',
-        'URL-only assessments do not provide source-code write access. Upload a project archive to request source code repairs.',
+        'URL-only assessments do not provide repository write access. Use "Generate Suggested Fix (URL-Only)" for copyable code and manual instructions, or scan a GitHub repository / ZIP archive to apply verified patches.',
       );
     }
 
-    const filePath = (issue.file_path as string | null) ?? 'index.html';
-    const originalSource = await loadSourceFileFromAssessmentArchive(
+    const requestedPath = (issue.file_path as string | null) ?? 'index.html';
+    const loadedSource = await loadSourceFileFromAssessmentArchive(
       assessment.archive_storage_path,
-      filePath,
+      requestedPath,
+      issue.dom_snippet as string,
+      issue.selector as string,
     );
+    const filePath = loadedSource.filePath;
+    const originalSource = loadedSource.content;
 
     const aiRes = await generateRepairProposalWithGemini({
       issueTitle: issue.title as string,
@@ -235,6 +336,93 @@ repairsRouter.post('/request', async (req: AuthenticatedRequest, res, next) => {
     });
 
     res.status(201).json(created);
+  } catch (err) {
+    next(err);
+  }
+});
+
+repairsRouter.post('/suggest', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const body = z
+      .object({
+        issueId: z.string().uuid(),
+        guidance: z.string().trim().max(800).optional(),
+      })
+      .parse(req.body);
+    const db = getSupabaseServiceClient()!;
+    const userId = req.userId!;
+
+    const { data: issue, error: issueErr } = await db
+      .from('issues')
+      .select('*')
+      .eq('id', body.issueId)
+      .eq('user_id', userId)
+      .single();
+
+    if (issueErr || !issue) {
+      throw new HttpError(404, 'NOT_FOUND', 'Issue not found.');
+    }
+
+    const aiRes = await generateSuggestedFixWithGemini({
+      issueTitle: issue.title as string,
+      ruleId: issue.rule_id as string,
+      wcagCriterion: issue.wcag_criterion as string,
+      severity: issue.severity as string,
+      selector: issue.selector as string,
+      domSnippet: issue.dom_snippet as string,
+      pageUrl: (issue.page_url as string | null) ?? undefined,
+      guidance: body.guidance,
+    });
+
+    if (!aiRes.ok || !aiRes.suggestion) {
+      throw new HttpError(
+        503,
+        'AI_UNAVAILABLE',
+        aiRes.error ?? 'Gemini could not generate an advisory suggested fix right now.',
+      );
+    }
+
+    const suggestedFix = {
+      ...aiRes.suggestion,
+      modelName: aiRes.modelName,
+    };
+
+    const existingEvidence =
+      issue.evidence && typeof issue.evidence === 'object'
+        ? (issue.evidence as Record<string, unknown>)
+        : {};
+
+    const { error: updErr } = await db
+      .from('issues')
+      .update({
+        evidence: {
+          ...existingEvidence,
+          suggestedFix,
+        },
+      })
+      .eq('id', issue.id)
+      .eq('user_id', userId);
+
+    if (updErr) {
+      throw new HttpError(500, 'SERVER_ERROR', `Failed to save suggested fix: ${updErr.message}`);
+    }
+
+    await db.from('activity_events').insert({
+      user_id: userId,
+      project_id: issue.project_id,
+      event_type: 'repair_decision',
+      summary: `Generated advisory suggested fix for URL-only finding ${issue.rule_id} (${issue.selector})`,
+      metadata: {
+        assessmentId: issue.assessment_id,
+        issueId: issue.id,
+        advisoryOnly: true,
+      },
+    });
+
+    res.status(201).json({
+      issueId: issue.id,
+      suggestedFix,
+    });
   } catch (err) {
     next(err);
   }
@@ -438,6 +626,141 @@ repairsRouter.post('/:id/request-revision', async (req: AuthenticatedRequest, re
   }
 });
 
+repairsRouter.post('/:id/apply-branch', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    if (!isGitHubConfigured()) {
+      throw new HttpError(
+        503,
+        'BACKEND_NOT_CONFIGURED',
+        'GitHub App credentials are not configured on the server.',
+      );
+    }
+
+    const db = getSupabaseServiceClient()!;
+    const userId = req.userId!;
+    const proposalId = req.params.id;
+
+    const { data: proposal, error: propErr } = await db
+      .from('repair_proposals')
+      .select(
+        '*, repair_decisions(decision, created_at), issues(rule_id, title), assessments(id, project_id, source_type, repository_slug, branch)',
+      )
+      .eq('id', proposalId)
+      .eq('user_id', userId)
+      .single();
+
+    if (propErr || !proposal) {
+      throw new HttpError(404, 'NOT_FOUND', 'Repair proposal not found.');
+    }
+
+    const decisions = Array.isArray(proposal.repair_decisions)
+      ? (proposal.repair_decisions as Array<{ decision: string; created_at?: string }>)
+      : [];
+
+    const { data: latestVerification } = await db
+      .from('verification_runs')
+      .select('id, build_status, outcome, checks')
+      .eq('assessment_id', proposal.assessment_id)
+      .eq('proposal_id', proposalId)
+      .eq('user_id', userId)
+      .order('started_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    assertProposalVerifiedForGitHubAction({
+      lifecycleStatus: String(proposal.lifecycle_status),
+      decisions,
+      latestVerification: latestVerification as {
+        build_status?: string | null;
+        outcome?: string | null;
+        checks?: Array<{ status?: string; executionScope?: string }> | null;
+      } | null,
+      actionLabel: 'branch_apply',
+    });
+
+    const assessment = proposal.assessments as {
+      id: string;
+      project_id: string;
+      source_type: string;
+      repository_slug?: string | null;
+      branch?: string | null;
+    } | null;
+
+    if (!assessment || assessment.source_type !== 'github' || !assessment.repository_slug || !assessment.branch) {
+      throw new HttpError(
+        422,
+        'VALIDATION_ERROR',
+        'Branch application is only supported for connected GitHub repository assessments.',
+      );
+    }
+
+    const { data: connection } = await db
+      .from('github_installations')
+      .select('installation_id, status')
+      .eq('user_id', userId)
+      .eq('status', 'active')
+      .order('updated_at', { ascending: false })
+      .limit(1)
+      .maybeSingle();
+
+    if (!connection?.installation_id) {
+      throw new HttpError(
+        422,
+        'VALIDATION_ERROR',
+        'No active GitHub App installation is connected for this account.',
+      );
+    }
+
+    const issue = proposal.issues as { rule_id?: string; title?: string } | null;
+    const [owner, repo] = assessment.repository_slug.split('/');
+    const sanitizedRule = (issue?.rule_id ?? 'a11y').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 32);
+    const repairBranch =
+      (proposal.branch_name as string | null) ??
+      `accessable/fix-${sanitizedRule}-${proposalId.slice(0, 8)}`;
+
+    const token = await getInstallationAccessToken(db, connection.installation_id as string);
+    const commitResult = await pushRepairBranchCommit({
+      token,
+      owner,
+      repo,
+      baseBranch: assessment.branch,
+      repairBranch,
+      filePath: proposal.file_path as string,
+      updatedContent: proposal.proposed_source as string,
+      commitMessage: `fix(a11y): ${issue?.title ?? 'Accessibility repair'} [${proposal.file_path}]`,
+    });
+
+    await db
+      .from('repair_proposals')
+      .update({
+        branch_name: commitResult.branchName,
+        lifecycle_status: 'APPLIED',
+      })
+      .eq('id', proposalId)
+      .eq('user_id', userId);
+
+    await db.from('activity_events').insert({
+      user_id: userId,
+      project_id: assessment.project_id,
+      event_type: 'github',
+      summary: `Applied approved repair to working branch "${commitResult.branchName}" on ${assessment.repository_slug}`,
+      metadata: {
+        proposalId,
+        branchName: commitResult.branchName,
+        commitSha: commitResult.commitSha,
+      },
+    });
+
+    res.json({
+      branchName: commitResult.branchName,
+      commitSha: commitResult.commitSha,
+      lifecycleStatus: 'APPLIED',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 repairsRouter.post('/:id/pull-request', async (req: AuthenticatedRequest, res, next) => {
   try {
     if (!isGitHubConfigured()) {
@@ -478,18 +801,6 @@ repairsRouter.post('/:id/pull-request', async (req: AuthenticatedRequest, res, n
     const decisions = Array.isArray(proposal.repair_decisions)
       ? (proposal.repair_decisions as Array<{ decision: string; created_at: string }>)
       : [];
-    const hasApproval = decisions.some((d) => d.decision === 'APPROVED');
-
-    if (
-      !hasApproval ||
-      (proposal.lifecycle_status !== 'APPROVED' && proposal.lifecycle_status !== 'VERIFICATION_PASSED')
-    ) {
-      throw new HttpError(
-        409,
-        'CONFLICT',
-        'Explicit developer approval is required before creating a Pull Request.',
-      );
-    }
 
     const { data: latestVerification } = await db
       .from('verification_runs')
@@ -501,13 +812,16 @@ repairsRouter.post('/:id/pull-request', async (req: AuthenticatedRequest, res, n
       .limit(1)
       .maybeSingle();
 
-    if (!latestVerification || latestVerification.outcome !== 'fixed_and_verified') {
-      throw new HttpError(
-        409,
-        'CONFLICT',
-        'Required verification checks must succeed (fixed_and_verified) before opening a Pull Request.',
-      );
-    }
+    assertProposalVerifiedForGitHubAction({
+      lifecycleStatus: String(proposal.lifecycle_status),
+      decisions,
+      latestVerification: latestVerification as {
+        build_status?: string | null;
+        outcome?: string | null;
+        checks?: Array<{ status?: string; executionScope?: string }> | null;
+      } | null,
+      actionLabel: 'pull_request',
+    });
 
     const assessment = proposal.assessments as {
       id: string;
@@ -553,18 +867,31 @@ repairsRouter.post('/:id/pull-request', async (req: AuthenticatedRequest, res, n
 
     const [owner, repo] = assessment.repository_slug.split('/');
     const sanitizedRule = (issue?.rule_id ?? 'a11y').replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 32);
-    const repairBranch = `accessable/fix-${sanitizedRule}-${proposalId.slice(0, 8)}`;
+    const repairBranch =
+      (proposal.branch_name as string | null) ??
+      `accessable/fix-${sanitizedRule}-${proposalId.slice(0, 8)}`;
 
-    const checks = Array.isArray(latestVerification.checks)
-      ? (latestVerification.checks as Array<{
+    const verifiedRun = latestVerification!;
+    const checks = Array.isArray(verifiedRun.checks)
+      ? (verifiedRun.checks as Array<{
           name: string;
           status: string;
           evidenceSummary?: string;
+          beforeSummary?: string;
+          afterSummary?: string;
         }>)
       : [];
 
     const verificationSummaryLines = checks
-      .map((c) => `- **${c.name}**: \`${c.status}\`${c.evidenceSummary ? ` — ${c.evidenceSummary}` : ''}`)
+      .map((c) => {
+        const parts = [
+          `- **${c.name}**: \`${c.status}\``,
+          c.beforeSummary ? `Before: ${c.beforeSummary}` : '',
+          c.afterSummary ? `After: ${c.afterSummary}` : '',
+          c.evidenceSummary ? `(${c.evidenceSummary})` : '',
+        ].filter(Boolean);
+        return parts.join(' — ');
+      })
       .join('\n');
 
     const prTitle = `fix(a11y): ${issue?.title ?? 'Accessibility repair'} (WCAG ${issue?.wcag_criterion ?? '2.2'})`;
@@ -578,7 +905,7 @@ repairsRouter.post('/:id/pull-request', async (req: AuthenticatedRequest, res, n
       `- **Expected Impact**: ${proposal.expected_improvement}`,
       '',
       '### Verification Summary',
-      `- **Overall Outcome**: \`${latestVerification.outcome}\` (Build: \`${latestVerification.build_status}\`)`,
+      `- **Overall Outcome**: \`${verifiedRun.outcome}\` (Build: \`${verifiedRun.build_status}\`)`,
       verificationSummaryLines,
       '',
       '### Limitations & Required Manual Sign-Off',
@@ -607,7 +934,7 @@ repairsRouter.post('/:id/pull-request', async (req: AuthenticatedRequest, res, n
         pr_number: prResult.prNumber,
         pr_url: prResult.prUrl,
         pr_status: 'open',
-        lifecycle_status: 'APPLIED',
+        lifecycle_status: 'VERIFICATION_PASSED',
       })
       .eq('id', proposalId)
       .eq('user_id', userId);

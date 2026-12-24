@@ -17,6 +17,9 @@ import {
   withHeavyJobLock,
 } from '../lib/heavyJobController.ts';
 import { computeIssuePriority } from '../lib/prioritisation.ts';
+import { normalizeAndDeduplicateIssues } from '../lib/issueNormalization.ts';
+import { SCREENSHOT_LIMITS } from '../lib/screenshotStorage.ts';
+import { isPrivateOrReservedIp, validatePublicAssessmentUrl } from '../lib/ssrf.ts';
 import {
   runInteractionContracts,
   type InteractionContractExecutionResult,
@@ -44,6 +47,8 @@ export interface ScannedIssue {
   humanImpactSummary: string;
   affectedUserGroups: string[];
   evidence: Record<string, unknown>;
+  /** Transient raw JPEG bytes captured in-memory and uploaded to Supabase Storage by the assessment runner. */
+  _pendingScreenshotBuffer?: Buffer;
 }
 
 export interface CapturedScreenReaderDiagnostics {
@@ -93,14 +98,51 @@ export interface ScreenReaderCaptureOptions {
   };
 }
 
+export interface ScanAuthConfig {
+  loginUrl?: string;
+  username?: string;
+  password?: string;
+  usernameSelector?: string;
+  passwordSelector?: string;
+  submitSelector?: string;
+  successIndicator?: string;
+}
+
+export interface KeyboardSequenceStop {
+  step: number;
+  selector: string;
+  tag: string;
+  role: string;
+  name: string;
+  focusVisible: boolean;
+  visibleBox: boolean;
+  trapped: boolean;
+}
+
+export interface KeyboardInteractionRecord {
+  tabSequence: KeyboardSequenceStop[];
+  shiftTabVerified: boolean;
+  keyboardTrapsDetected: number;
+  hiddenFocusableCount: number;
+  missingFocusIndicatorCount: number;
+  escapeTested: boolean;
+  escapeRestoredFocus: boolean;
+}
+
 export interface ScanExecutionResult {
   pageUrl: string;
   pageTitle: string;
   axeVersion: string;
   playwrightVersion: string;
+  elementsInspected: number;
+  rulesExecuted: string[];
+  discoveredLinks?: string[];
+  keyboardAudit?: KeyboardInteractionRecord;
   issues: ScannedIssue[];
   screenReaderSnapshot: CapturedScreenReaderSnapshot;
   interactionContracts: InteractionContractExecutionResult[];
+  /** Transient compressed full-page baseline JPEG (original_assessment) for rendered scans. */
+  baselineScreenshotBuffer?: Buffer;
 }
 
 export interface PlaywrightWorkerHealthResult {
@@ -1334,17 +1376,270 @@ async function runStageWithTimeout<T>(
   }
 }
 
+export async function recordKeyboardInteractionSequence(
+  page: Page,
+): Promise<KeyboardInteractionRecord> {
+  const tabSequence: KeyboardSequenceStop[] = [];
+  let consecutiveSameCount = 0;
+  let prevSignature = '';
+  let keyboardTrapsDetected = 0;
+
+  // Click document body or reset focus cleanly before recording sequence from top
+  await page.evaluate(() => {
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) {
+      document.activeElement.blur();
+    }
+  });
+
+  const maxSteps = 20;
+  for (let step = 1; step <= maxSteps; step += 1) {
+    await page.keyboard.press('Tab').catch(() => undefined);
+    const info = await page
+      .evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body || el === document.documentElement) {
+          return null;
+        }
+        const tag = el.tagName.toLowerCase();
+        const role = el.getAttribute('role') || tag;
+        const name = (
+          el.getAttribute('aria-label') ||
+          el.textContent?.trim() ||
+          el.getAttribute('title') ||
+          el.getAttribute('placeholder') ||
+          ''
+        )
+          .replace(/\s+/g, ' ')
+          .slice(0, 60);
+
+        const rect = el.getBoundingClientRect();
+        const cs = window.getComputedStyle(el);
+        const visibleBox =
+          cs.display !== 'none' &&
+          cs.visibility !== 'hidden' &&
+          rect.width > 0 &&
+          rect.height > 0;
+
+        const hasOutline = cs.outlineStyle !== 'none' && parseFloat(cs.outlineWidth || '0') > 0;
+        const hasShadow = Boolean(cs.boxShadow && cs.boxShadow !== 'none');
+        const focusVisible = hasOutline || hasShadow;
+
+        const id = el.id ? `#${el.id}` : '';
+        const cls =
+          typeof el.className === 'string' && el.className.trim()
+            ? `.${el.className.trim().split(/\s+/)[0]}`
+            : '';
+        const selector = id ? `${tag}${id}` : `${tag}${cls}`;
+
+        return { selector, tag, role, name, focusVisible, visibleBox };
+      })
+      .catch(() => null);
+
+    if (!info) break;
+
+    const sig = `${info.selector}::${info.name}`;
+    if (sig === prevSignature) {
+      consecutiveSameCount += 1;
+    } else {
+      consecutiveSameCount = 1;
+      prevSignature = sig;
+    }
+
+    const trapped = consecutiveSameCount >= 3;
+    if (trapped) {
+      keyboardTrapsDetected += 1;
+      tabSequence.push({ step, ...info, trapped: true });
+      break;
+    }
+
+    tabSequence.push({ step, ...info, trapped: false });
+  }
+
+  let shiftTabVerified = true;
+  if (tabSequence.length >= 2) {
+    const beforeShift = tabSequence[tabSequence.length - 1].selector;
+    await page.keyboard.press('Shift+Tab').catch(() => undefined);
+    const afterShiftTag = await page
+      .evaluate(() => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return 'BODY';
+        return el.id ? `${el.tagName.toLowerCase()}#${el.id}` : el.tagName.toLowerCase();
+      })
+      .catch(() => beforeShift);
+    shiftTabVerified = afterShiftTag !== beforeShift;
+  }
+
+  let escapeTested = false;
+  let escapeRestoredFocus = true;
+  const openOverlayCount = await page
+    .locator('[role="dialog"]:visible, dialog[open], [aria-expanded="true"]')
+    .count()
+    .catch(() => 0);
+  if (openOverlayCount > 0) {
+    escapeTested = true;
+    await page.keyboard.press('Escape').catch(() => undefined);
+    await page.waitForTimeout(150);
+    const remainingOpen = await page
+      .locator('[role="dialog"]:visible, dialog[open]')
+      .count()
+      .catch(() => 0);
+    escapeRestoredFocus = remainingOpen === 0;
+  }
+
+  return {
+    tabSequence,
+    shiftTabVerified,
+    keyboardTrapsDetected,
+    hiddenFocusableCount: tabSequence.filter((s) => !s.visibleBox).length,
+    missingFocusIndicatorCount: tabSequence.filter((s) => s.visibleBox && !s.focusVisible).length,
+    escapeTested,
+    escapeRestoredFocus,
+  };
+}
+
+async function captureHighlightedIssueScreenshots(
+  page: Page,
+  issues: ScannedIssue[],
+): Promise<void> {
+  let captured = 0;
+  for (const issue of issues) {
+    if (captured >= SCREENSHOT_LIMITS.maxPerScan) {
+      issue.evidence = {
+        ...issue.evidence,
+        screenshotReason: `Screenshot skipped: reached max ${SCREENSHOT_LIMITS.maxPerScan} screenshots per assessment.`,
+      };
+      continue;
+    }
+    if (!issue.selector || issue.selector === 'document') {
+      issue.evidence = {
+        ...issue.evidence,
+        screenshotReason: 'Screenshot skipped: document-level finding has no single bounded element.',
+      };
+      continue;
+    }
+    try {
+      const locator = page.locator(issue.selector).first();
+      if ((await locator.count()) === 0) {
+        issue.evidence = {
+          ...issue.evidence,
+          screenshotReason: 'Screenshot skipped: element selector was no longer present during capture.',
+        };
+        continue;
+      }
+      const box = await locator.boundingBox().catch(() => null);
+      if (!box || box.width <= 0 || box.height <= 0) {
+        issue.evidence = {
+          ...issue.evidence,
+          screenshotReason: 'Screenshot skipped: element had zero rendered bounding box.',
+        };
+        continue;
+      }
+
+      await locator.scrollIntoViewIfNeeded({ timeout: 1500 }).catch(() => undefined);
+      await locator.evaluate((el) => {
+        const h = el as HTMLElement;
+        h.dataset.accessableOrigOutline = h.style.outline;
+        h.dataset.accessableOrigOffset = h.style.outlineOffset;
+        h.style.outline = '4px solid #F43F5E';
+        h.style.outlineOffset = '3px';
+      });
+
+      const jpegBuf = await page.screenshot({
+        type: 'jpeg',
+        quality: SCREENSHOT_LIMITS.jpegQuality,
+        timeout: 2500,
+      });
+
+      await locator
+        .evaluate((el) => {
+          const h = el as HTMLElement;
+          h.style.outline = h.dataset.accessableOrigOutline ?? '';
+          h.style.outlineOffset = h.dataset.accessableOrigOffset ?? '';
+          delete h.dataset.accessableOrigOutline;
+          delete h.dataset.accessableOrigOffset;
+        })
+        .catch(() => undefined);
+
+      // Keep storage object payload bounded (~15-75KB JPEG max) and store in Supabase Storage rather than DB JSONB
+      if (jpegBuf.byteLength > 0 && jpegBuf.byteLength <= SCREENSHOT_LIMITS.maxBytes) {
+        issue._pendingScreenshotBuffer = Buffer.from(jpegBuf);
+        captured += 1;
+      } else {
+        issue.evidence = {
+          ...issue.evidence,
+          screenshotReason: `Screenshot skipped: compressed JPEG (${jpegBuf.byteLength} bytes) exceeded ${SCREENSHOT_LIMITS.maxBytes} byte payload cap.`,
+        };
+      }
+    } catch {
+      issue.evidence = {
+        ...issue.evidence,
+        screenshotReason: 'Screenshot skipped: Playwright could not capture highlighted element.',
+      };
+    }
+  }
+}
+
+export interface ReusableScanSession {
+  browser: Browser;
+  context: BrowserContext;
+  alreadyAuthenticated?: boolean;
+}
+
+export async function installPublicSsrfRouteGuard(
+  context: BrowserContext,
+  validator: typeof validatePublicAssessmentUrl = validatePublicAssessmentUrl,
+): Promise<void> {
+  // Very brief cache (1s) for non-document assets only; document navigations always re-validate DNS to defend against TOCTOU DNS rebinding.
+  const recentSubresourceCache = new Map<string, { allowed: boolean; expiresAt: number }>();
+  await context.route(/^https?:\/\//i, async (route) => {
+    const request = route.request();
+    const reqUrl = request.url();
+    const isDocumentNav = request.isNavigationRequest() || request.resourceType() === 'document';
+    let hostKey: string;
+    try {
+      hostKey = new URL(reqUrl).hostname.toLowerCase();
+    } catch {
+      await route.abort('blockedbyclient').catch(() => undefined);
+      return;
+    }
+
+    const now = Date.now();
+    const cached = !isDocumentNav ? recentSubresourceCache.get(hostKey) : undefined;
+    let allowed: boolean;
+    if (cached && cached.expiresAt > now) {
+      allowed = cached.allowed;
+    } else {
+      const verdict = await validator(reqUrl).catch(() => ({ allowed: false }));
+      allowed = verdict.allowed;
+      if (!isDocumentNav) {
+        recentSubresourceCache.set(hostKey, { allowed, expiresAt: now + 1000 });
+      }
+    }
+
+    if (!allowed) {
+      await route.abort('blockedbyclient').catch(() => undefined);
+      return;
+    }
+    await route.continue().catch(() => undefined);
+  });
+}
+
 export async function runAccessibilityScan(options: {
   targetUrl: string;
   wcagLevel: WcagTarget;
   includeScreenReaderSnapshot?: boolean;
   includeInteractionContracts?: boolean;
+  includeKeyboardAudit?: boolean;
+  captureScreenshots?: boolean;
   viewport?: { width: number; height: number };
   timeoutMs?: number;
   navigationTimeoutMs?: number;
   overallTimeoutMs?: number;
   assessmentId?: string;
   screenReaderCaptureOptions?: ScreenReaderCaptureOptions;
+  authConfig?: ScanAuthConfig;
+  enforcePublicSsrf?: boolean;
+  existingSession?: ReusableScanSession;
 }): Promise<ScanExecutionResult> {
   const navigationTimeoutMs =
     options.navigationTimeoutMs ?? options.timeoutMs ?? serverEnv.PLAYWRIGHT_NAVIGATION_TIMEOUT_MS;
@@ -1396,37 +1691,48 @@ export async function runAccessibilityScan(options: {
 
     const executeScan = async (): Promise<ScanExecutionResult> => {
       throwIfShuttingDown(currentStage);
-      const executablePath = resolveChromiumExecutablePath();
-      const launchedBrowser = await launchAuditBrowser();
-      if (timedOut || isShuttingDown()) {
-        await closeBrowserSafely(launchedBrowser, undefined, undefined, { label: logPrefix });
-        if (isShuttingDown()) throw new ShutdownRejectedError();
-        throw new Error(`Accessibility scan timed out after ${overallTimeoutMs}ms for ${options.targetUrl}`);
-      }
-      browser = launchedBrowser;
-      registerActiveBrowser(browser, async () => {
-        await closeBrowserSafely(browser, context, page, { closeTimeoutMs: 1500, label: logPrefix });
-      });
-      const browserVersion = browser.version();
       let failedRequests = 0;
 
-      browser.on('disconnected', () => {
-        if (!timedOut && currentStage !== 'completed' && currentStage !== 'closing') {
-          const err = new Error(
-            `Chromium browser disconnected unexpectedly during "${currentStage}" for ${safeTarget}.`,
-          );
-          console.error(`${logPrefix} ${err.message} rssMB=${getRssMb()}`);
-          abortReject?.(err);
+      if (options.existingSession) {
+        browser = options.existingSession.browser;
+        context = options.existingSession.context;
+        logStage('chromium_reused', `version="${browser.version()}"`);
+      } else {
+        const executablePath = resolveChromiumExecutablePath();
+        const launchedBrowser = await launchAuditBrowser();
+        if (timedOut || isShuttingDown()) {
+          await closeBrowserSafely(launchedBrowser, undefined, undefined, { label: logPrefix });
+          if (isShuttingDown()) throw new ShutdownRejectedError();
+          throw new Error(`Accessibility scan timed out after ${overallTimeoutMs}ms for ${options.targetUrl}`);
         }
-      });
+        browser = launchedBrowser;
+        registerActiveBrowser(browser, async () => {
+          await closeBrowserSafely(browser, context, page, { closeTimeoutMs: 1500, label: logPrefix });
+        });
+        const browserVersion = browser.version();
 
-      logStage('chromium_launched', `version="${browserVersion}" executable="${executablePath ?? 'default'}"`);
+        browser.on('disconnected', () => {
+          if (!timedOut && currentStage !== 'completed' && currentStage !== 'closing') {
+            const err = new Error(
+              `Chromium browser disconnected unexpectedly during "${currentStage}" for ${safeTarget}.`,
+            );
+            console.error(`${logPrefix} ${err.message} rssMB=${getRssMb()}`);
+            abortReject?.(err);
+          }
+        });
 
-      currentStage = 'context_setup';
-      context = await browser.newContext({
-        viewport: options.viewport ?? { width: 1440, height: 900 },
-        serviceWorkers: 'block',
-      });
+        logStage('chromium_launched', `version="${browserVersion}" executable="${executablePath ?? 'default'}"`);
+
+        currentStage = 'context_setup';
+        context = await browser.newContext({
+          viewport: options.viewport ?? { width: 1440, height: 900 },
+          serviceWorkers: 'block',
+        });
+        if (options.enforcePublicSsrf) {
+          await installPublicSsrfRouteGuard(context);
+        }
+      }
+
       page = await context.newPage();
       page.setDefaultTimeout(stepTimeoutMs);
       page.setDefaultNavigationTimeout(navigationTimeoutMs);
@@ -1441,9 +1747,110 @@ export async function runAccessibilityScan(options: {
       page.on('requestfailed', () => {
         failedRequests += 1;
       });
+      if (options.enforcePublicSsrf) {
+        page.on('response', (response) => {
+          void response
+            .serverAddr()
+            .then((addr) => {
+              if (addr?.ipAddress && isPrivateOrReservedIp(addr.ipAddress)) {
+                abortReject?.(
+                  new Error(
+                    `SSRF blocked: socket resolved to private/reserved IP (${addr.ipAddress}), indicating possible DNS rebinding.`,
+                  ),
+                );
+              }
+            })
+            .catch(() => undefined);
+        });
+      }
 
       currentStage = 'navigation';
       throwIfShuttingDown(currentStage);
+
+      // Section 2C: Optional isolated login flow before navigating to protected target
+      const loginUsername = options.authConfig?.username?.trim();
+      const loginPassword = options.authConfig?.password;
+      if (loginUsername && loginPassword && !options.existingSession?.alreadyAuthenticated) {
+        const auth = options.authConfig!;
+        const explicitLoginUrl = auth.loginUrl?.trim();
+        let loginTarget = options.targetUrl;
+        if (explicitLoginUrl) {
+          const ssrfCheck = await validatePublicAssessmentUrl(explicitLoginUrl);
+          if (!ssrfCheck.allowed || !ssrfCheck.normalizedUrl) {
+            throw new Error(
+              `Authentication failed: login URL rejected (${ssrfCheck.reason ?? 'invalid URL'}).`,
+            );
+          }
+          loginTarget = ssrfCheck.normalizedUrl;
+        }
+
+        const loginBudgetMs = Math.min(navigationTimeoutMs, remainingBudgetMs());
+        await Promise.race([
+          page.goto(loginTarget, {
+            waitUntil: 'domcontentloaded',
+            timeout: loginBudgetMs,
+          }),
+          abortPromise,
+        ]);
+
+        const userSel =
+          auth.usernameSelector?.trim() ||
+          'input[type="email"], input[name*="email" i], input[name*="user" i], input[id*="email" i], input[id*="user" i], input[type="text"]';
+        const passSel = auth.passwordSelector?.trim() || 'input[type="password"]';
+        const submitSel =
+          auth.submitSelector?.trim() ||
+          'button[type="submit"], input[type="submit"], button:has-text("Sign in"), button:has-text("Log in")';
+
+        const userLoc = page.locator(userSel).first();
+        const passLoc = page.locator(passSel).first();
+        if ((await userLoc.count()) === 0 || (await passLoc.count()) === 0) {
+          throw new Error(
+            'Authentication failed: username or password input could not be located on login page.',
+          );
+        }
+
+        await userLoc.fill(loginUsername, { timeout: 5000 });
+        await passLoc.fill(loginPassword, { timeout: 5000 });
+        const loginUrlBeforeSubmit = page.url();
+
+        const submitLoc = page.locator(submitSel).first();
+        if ((await submitLoc.count()) > 0) {
+          await submitLoc.click({ timeout: 5000 });
+        } else {
+          await passLoc.press('Enter', { timeout: 5000 });
+        }
+
+        await page.waitForTimeout(1500);
+        await page.waitForLoadState('load', { timeout: 5000 }).catch(() => undefined);
+
+        if (auth.successIndicator?.trim()) {
+          const matched = await page
+            .locator(auth.successIndicator.trim())
+            .first()
+            .isVisible()
+            .catch(() => false);
+          if (!matched) {
+            throw new Error(
+              `Authentication failed: expected post-login selector "${auth.successIndicator}" did not appear.`,
+            );
+          }
+        } else {
+          const stillHasPassword = await page
+            .locator('input[type="password"]')
+            .first()
+            .isVisible()
+            .catch(() => false);
+          const stayedOnLoginUrl =
+            page.url() === loginUrlBeforeSubmit && loginTarget !== options.targetUrl;
+          if (stillHasPassword && stayedOnLoginUrl) {
+            throw new Error(
+              'Authentication failed: login form remained visible after submitting credentials.',
+            );
+          }
+        }
+        logStage('auth_completed', 'Session authenticated in isolated incognito context');
+      }
+
       const navBudgetMs = Math.min(navigationTimeoutMs, remainingBudgetMs());
       logStage('navigation_started', `target=${safeTarget} timeoutMs=${navBudgetMs}`);
 
@@ -1457,6 +1864,14 @@ export async function runAccessibilityScan(options: {
           abortPromise,
         ]);
         navResponseStatus = response?.status() ?? null;
+        if (options.enforcePublicSsrf && response) {
+          const serverAddr = await response.serverAddr().catch(() => null);
+          if (serverAddr?.ipAddress && isPrivateOrReservedIp(serverAddr.ipAddress)) {
+            throw new Error(
+              `SSRF blocked: remote socket IP (${serverAddr.ipAddress}) is in a private/reserved range.`,
+            );
+          }
+        }
       } catch (navErr) {
         const msg = navErr instanceof Error ? navErr.message : String(navErr);
         if (/timeout/i.test(msg)) {
@@ -1471,6 +1886,14 @@ export async function runAccessibilityScan(options: {
       }
 
       const finalUrl = page.url();
+      if (options.enforcePublicSsrf) {
+        const finalCheck = await validatePublicAssessmentUrl(finalUrl);
+        if (!finalCheck.allowed) {
+          throw new Error(
+            `Navigation blocked: redirected to disallowed internal/private address (${finalCheck.reason ?? 'SSRF policy'}).`,
+          );
+        }
+      }
       logStage(
         'navigation_domcontentloaded',
         `status=${navResponseStatus ?? 'none'} finalUrl=${formatScanTargetForLog(finalUrl)} failedRequests=${failedRequests}`,
@@ -1557,6 +1980,13 @@ export async function runAccessibilityScan(options: {
       );
       logStage('axe_completed', `violations=${axeResults.violations.length}`);
 
+      const rulesExecuted = Array.from(
+        new Set([
+          ...(axeResults.violations ?? []).map((v) => v.id),
+          ...(axeResults.passes ?? []).map((p) => p.id),
+        ]),
+      );
+
       const issues: ScannedIssue[] = axeResults.violations.map((v) => {
         const severity = (v.impact ?? 'moderate') as ScannedIssue['severity'];
         const { criterion, level } = extractWcagMetadata(v.tags);
@@ -1594,6 +2024,12 @@ export async function runAccessibilityScan(options: {
             nodeCount: v.nodes.length,
             failureSummary: firstNode?.failureSummary ?? '',
             tags: v.tags,
+            affectedElements: v.nodes.slice(0, 20).map((n) => ({
+              selector: n.target?.join(', ') || 'document',
+              domSnippet: n.html || '',
+              pageUrl: finalUrl,
+              failureSummary: n.failureSummary ?? '',
+            })),
           },
         };
       });
@@ -1643,6 +2079,188 @@ export async function runAccessibilityScan(options: {
         `results=${interactionContracts.map((c) => `${c.componentType}:${c.status}`).join(',')}`,
       );
 
+      // Section 2D: Real Keyboard Interaction Recording
+      let keyboardAudit: KeyboardInteractionRecord | undefined;
+      if (options.includeKeyboardAudit !== false && remainingBudgetMs() > 3000) {
+        keyboardAudit = await runStageWithTimeout(
+          'keyboard_recording',
+          Math.min(8000, remainingBudgetMs()),
+          recordKeyboardInteractionSequence(page),
+          abortPromise,
+        ).catch(() => undefined);
+
+        if (keyboardAudit && keyboardAudit.keyboardTrapsDetected > 0) {
+          const trapPriority = computeIssuePriority({
+            ruleId: 'keyboard-trap',
+            severity: 'critical',
+            nodeCount: keyboardAudit.keyboardTrapsDetected,
+            origin: 'deterministic_playwright',
+          });
+          issues.push({
+            ruleId: 'keyboard-trap',
+            title: 'Keyboard focus trap blocks Tab traversal',
+            severity: 'critical',
+            priorityScore: trapPriority.priorityScore,
+            priorityRationale: trapPriority.priorityRationale,
+            blocksCriticalTask: true,
+            frequencyCount: keyboardAudit.keyboardTrapsDetected,
+            findingConfidence: trapPriority.findingConfidence,
+            category: 'keyboard',
+            wcagCriterion: '2.1.2',
+            wcagLevel: 'A',
+            origin: 'deterministic_playwright',
+            selector:
+              keyboardAudit.tabSequence.find((s) => s.trapped)?.selector || 'document',
+            domSnippet:
+              keyboardAudit.tabSequence.find((s) => s.trapped)?.tag || 'interactive element',
+            pageUrl: finalUrl,
+            humanImpactSummary:
+              'Keyboard-only and switch users cannot navigate past this component using Tab / Shift+Tab.',
+            affectedUserGroups: inferAffectedUserGroups('keyboard'),
+            evidence: {
+              trapsDetected: keyboardAudit.keyboardTrapsDetected,
+              tabStepsRecorded: keyboardAudit.tabSequence.length,
+            },
+          });
+        }
+
+        if (keyboardAudit && keyboardAudit.missingFocusIndicatorCount > 0) {
+          const focusPriority = computeIssuePriority({
+            ruleId: 'focus-visible-indicator',
+            severity: 'serious',
+            nodeCount: keyboardAudit.missingFocusIndicatorCount,
+            origin: 'deterministic_playwright',
+          });
+          const firstMissing = keyboardAudit.tabSequence.find((s) => !s.focusVisible);
+          issues.push({
+            ruleId: 'focus-visible-indicator',
+            title: 'Focused interactive element lacks a visible focus indicator',
+            severity: 'serious',
+            priorityScore: focusPriority.priorityScore,
+            priorityRationale: focusPriority.priorityRationale,
+            blocksCriticalTask: false,
+            frequencyCount: keyboardAudit.missingFocusIndicatorCount,
+            findingConfidence: focusPriority.findingConfidence,
+            category: 'keyboard',
+            wcagCriterion: '2.4.7',
+            wcagLevel: 'AA',
+            origin: 'deterministic_playwright',
+            selector: firstMissing?.selector || 'interactive element',
+            domSnippet: `<${firstMissing?.tag ?? 'button'}>${firstMissing?.name ?? ''}</${firstMissing?.tag ?? 'button'}>`,
+            pageUrl: finalUrl,
+            humanImpactSummary:
+              'Sighted keyboard users lose track of where focus rests when outline and focus-ring styles are suppressed.',
+            affectedUserGroups: inferAffectedUserGroups('keyboard'),
+            evidence: {
+              missingFocusIndicatorCount: keyboardAudit.missingFocusIndicatorCount,
+            },
+          });
+        }
+      }
+
+      // Stage 1 (original_assessment) & Stage 2 (issue_highlighted) Screenshots for genuinely rendered pages
+      let baselineScreenshotBuffer: Buffer | undefined;
+      if (options.captureScreenshots !== false && remainingBudgetMs() > 2500) {
+        try {
+          const baseBuf = await page.screenshot({
+            type: 'jpeg',
+            quality: SCREENSHOT_LIMITS.jpegQuality,
+            timeout: 2500,
+          });
+          if (baseBuf.byteLength > 0 && baseBuf.byteLength <= SCREENSHOT_LIMITS.maxBytes) {
+            baselineScreenshotBuffer = Buffer.from(baseBuf);
+          }
+        } catch {
+          // Baseline viewport screenshot best-effort; never fail scan
+        }
+        if (issues.length > 0) {
+          await captureHighlightedIssueScreenshots(page, issues.slice(0, 6)).catch(() => undefined);
+        }
+      }
+
+      // Section 3.3: 320px Responsive Reflow & 200% Text Scaling Check (WCAG 1.4.10 / 1.4.4)
+      if (remainingBudgetMs() > 3000) {
+        const originalViewport = options.viewport ?? { width: 1440, height: 900 };
+        const reflowRes = await page
+          .evaluate(() => {
+            const origFont = document.documentElement.style.fontSize;
+            document.documentElement.style.fontSize = '200%';
+            const overflowAt200 =
+              document.documentElement.scrollWidth > window.innerWidth + 24;
+            const scrollW200 = document.documentElement.scrollWidth;
+            const innerW200 = window.innerWidth;
+            document.documentElement.style.fontSize = origFont;
+            return { overflowAt200, scrollW200, innerW200 };
+          })
+          .catch(() => ({ overflowAt200: false, scrollW200: 0, innerW200: 0 }));
+
+        await page.setViewportSize({ width: 320, height: 700 }).catch(() => undefined);
+        const reflow320 = await page
+          .evaluate(() => ({
+            overflowAt320: document.documentElement.scrollWidth > window.innerWidth + 8,
+            scrollW320: document.documentElement.scrollWidth,
+            innerW320: window.innerWidth,
+          }))
+          .catch(() => ({ overflowAt320: false, scrollW320: 0, innerW320: 0 }));
+        await page.setViewportSize(originalViewport).catch(() => undefined);
+
+        if (reflow320.overflowAt320 || reflowRes.overflowAt200) {
+          const reflowPriority = computeIssuePriority({
+            ruleId: 'responsive-reflow-200',
+            severity: 'serious',
+            nodeCount: 1,
+            origin: 'deterministic_playwright',
+          });
+          issues.push({
+            ruleId: 'responsive-reflow-200',
+            title: 'Horizontal overflow or clipping detected under 320px reflow / 200% text scaling',
+            severity: 'serious',
+            priorityScore: reflowPriority.priorityScore,
+            priorityRationale: reflowPriority.priorityRationale,
+            blocksCriticalTask: false,
+            frequencyCount: 1,
+            findingConfidence: reflowPriority.findingConfidence,
+            category: 'structure',
+            wcagCriterion: reflow320.overflowAt320 ? '1.4.10' : '1.4.4',
+            wcagLevel: 'AA',
+            origin: 'deterministic_playwright',
+            selector: 'html, body',
+            domSnippet: `320px viewport scrollWidth=${reflow320.scrollW320}px; 200% text scrollWidth=${reflowRes.scrollW200}px`,
+            pageUrl: finalUrl,
+            humanImpactSummary:
+              'Low-vision users zooming pages to 200%–400% experience horizontal scrolling or overlapping text.',
+            affectedUserGroups: ['Low-vision users', 'Screen magnifier users', 'Mobile users'],
+            evidence: {
+              overflowAt320: reflow320.overflowAt320,
+              scrollWidthAt320: reflow320.scrollW320,
+              overflowAt200: reflowRes.overflowAt200,
+              scrollWidthAt200: reflowRes.scrollW200,
+            },
+          });
+        }
+      }
+
+      // Collect same-origin links for multi-page crawl discovery
+      const discoveredLinks = await page
+        .evaluate(() => {
+          const origin = window.location.origin;
+          const hrefs: string[] = [];
+          for (const a of Array.from(document.querySelectorAll('a[href]'))) {
+            try {
+              const u = new URL((a as HTMLAnchorElement).href, window.location.href);
+              if (u.origin === origin && /^https?:$/i.test(u.protocol)) {
+                u.hash = '';
+                hrefs.push(u.toString());
+              }
+            } catch {
+              // ignore malformed href
+            }
+            if (hrefs.length >= 60) break;
+          }
+          return Array.from(new Set(hrefs));
+        })
+        .catch(() => [] as string[]);
+
       for (const contract of interactionContracts) {
         if (contract.status === 'fail' && contract.failureIssue) {
           const priority = computeIssuePriority({
@@ -1678,18 +2296,27 @@ export async function runAccessibilityScan(options: {
         }
       }
 
-      issues.sort((a, b) => b.priorityScore - a.priorityScore);
+      const deduplicatedIssues = normalizeAndDeduplicateIssues(issues);
+      deduplicatedIssues.sort((a, b) => b.priorityScore - a.priorityScore);
       currentStage = 'completed';
-      logStage('scan_completed', `issues=${issues.length} failedRequests=${failedRequests}`);
+      logStage(
+        'scan_completed',
+        `issues=${deduplicatedIssues.length} raw=${issues.length} failedRequests=${failedRequests}`,
+      );
 
       return {
         pageUrl: finalUrl,
         pageTitle,
         axeVersion: axeResults.testEngine?.version ?? 'axe-core',
-        playwrightVersion: `playwright/chromium ${browserVersion}`,
-        issues,
+        playwrightVersion: `playwright/chromium ${browser.version()}`,
+        elementsInspected: pageInfo.domNodes,
+        rulesExecuted,
+        discoveredLinks,
+        keyboardAudit,
+        issues: deduplicatedIssues,
         screenReaderSnapshot,
         interactionContracts,
+        baselineScreenshotBuffer,
       };
     };
 
@@ -1714,7 +2341,14 @@ export async function runAccessibilityScan(options: {
       unregisterAbort();
       if (deadlineTimer) clearTimeout(deadlineTimer);
       currentStage = 'closing';
-      await closeBrowserSafely(browser, context, page, { label: logPrefix });
+      if (options.existingSession) {
+        const activePage = page as Page | null;
+        if (activePage) {
+          await activePage.close().catch(() => undefined);
+        }
+      } else {
+        await closeBrowserSafely(browser, context, page, { label: logPrefix });
+      }
       logStage('browser_closed');
     }
   });

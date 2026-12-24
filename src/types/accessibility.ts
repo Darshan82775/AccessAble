@@ -35,7 +35,13 @@ export type RepairLifecycleStatus =
   | 'VERIFICATION_PASSED'
   | 'VERIFICATION_FAILED';
 
-export type VerificationStatus = 'not_run' | 'running' | 'passed' | 'failed';
+export type VerificationStatus =
+  | 'not_run'
+  | 'running'
+  | 'passed'
+  | 'failed'
+  | 'inconclusive'
+  | 'blocked';
 
 export type VerificationOutcome =
   | 'fixed_and_verified'
@@ -69,6 +75,76 @@ export interface ProjectSummary {
   assessments?: AssessmentRecord[];
 }
 
+export interface AffectedElementEvidence {
+  selector: string;
+  domSnippet: string;
+  pageUrl?: string | null;
+  filePath?: string | null;
+  lineNumber?: number | null;
+  failureSummary?: string;
+}
+
+export interface SuggestedFixGuidance {
+  summary: string;
+  language: string;
+  originalSnippet: string;
+  suggestedCode: string;
+  manualSteps: string[];
+  caveats: string[];
+  modelName?: string;
+  generatedAt: string;
+  isAdvisoryOnly: true;
+}
+
+export interface ScanCoverageTelemetry {
+  repositorySlug?: string;
+  branch?: string;
+  archiveLabel?: string;
+  filesDiscovered: number;
+  filesScanned: number;
+  filesSkippedCount: number;
+  filesSkipped: Array<{ path: string; reason: string }>;
+  scannedFiles: string[];
+  pagesDiscovered: number;
+  pagesScanned: number;
+  rulesExecuted: string[];
+  elementsInspected: number;
+  completionStatus: 'complete' | 'partial_static_source' | 'no_issues_found';
+  limitations: string[];
+  pagesSkipped?: Array<{ url: string; reason: string }>;
+  failedPages?: Array<{ url: string; error: string }>;
+  pageResults?: Array<{
+    url: string;
+    pageTitle: string;
+    issuesCount: number;
+    elementsInspected: number;
+  }>;
+  modeCapabilities?: Array<{
+    capability: string;
+    status: 'executed' | 'partial' | 'unsupported' | 'not_run' | 'advisory_only';
+    detail: string;
+  }>;
+}
+
+export interface KeyboardInteractionRecord {
+  tabSequence: Array<{
+    step: number;
+    selector: string;
+    tag: string;
+    role: string;
+    name: string;
+    focusVisible: boolean;
+    visibleBox: boolean;
+    trapped: boolean;
+  }>;
+  shiftTabVerified: boolean;
+  keyboardTrapsDetected: number;
+  hiddenFocusableCount: number;
+  missingFocusIndicatorCount: number;
+  escapeTested: boolean;
+  escapeRestoredFocus: boolean;
+}
+
 export interface AssessmentRecord {
   id: string;
   projectId: string;
@@ -90,6 +166,20 @@ export interface AssessmentRecord {
   axeVersion?: string;
   playwrightVersion?: string;
   issueCountBySeverity?: Record<IssueSeverity, number>;
+  scanCoverage?: ScanCoverageTelemetry;
+  keyboardAudit?: KeyboardInteractionRecord;
+  keyboardAuditStatus?: 'completed' | 'partial' | 'unsupported_source_only' | 'not_run';
+}
+
+export interface IndianStandardsMapping {
+  wcagCriterion: string;
+  gigw3Clause: string;
+  gigw3Section: string;
+  is17802Clause: string;
+  is17802Standard: string;
+  mappingBasis: string;
+  isExactClauseVerified?: boolean;
+  verificationStatusLabel?: string;
 }
 
 export interface AccessibilityIssue {
@@ -116,7 +206,60 @@ export interface AccessibilityIssue {
   lineNumber?: number;
   humanImpactSummary: string;
   affectedUserGroups: string[];
+  standardsMapping?: IndianStandardsMapping;
   detectedAt: string;
+  evidence?: {
+    affectedElements?: AffectedElementEvidence[];
+    mergedCount?: number;
+    normalizedKey?: string;
+    suggestedFix?: SuggestedFixGuidance;
+    screenshot?: {
+      storagePath: string;
+      apiPath: string;
+      filename: string;
+      assessmentId: string;
+      stage:
+        | 'original_assessment'
+        | 'issue_highlighted'
+        | 'pre_repair_baseline'
+        | 'post_repair_verification';
+      byteSize: number;
+      mimeType: 'image/jpeg';
+      pageUrl?: string;
+      selector?: string;
+      capturedAt: string;
+    };
+    screenshotReason?: string;
+    screenshotDataUrl?: string;
+    altTextProposal?: {
+      suggestedAltText: string;
+      isDecorativeCandidate: boolean;
+      rationale: string;
+      caveats: string[];
+      modelName?: string;
+    };
+    approvedAltText?: {
+      approvedAltText: string;
+      approvedAt: string;
+    };
+    contrastSuggestion?: {
+      currentForegroundHex: string;
+      currentBackgroundHex: string;
+      currentRatio: number;
+      suggestedForegroundHex: string;
+      suggestedBackgroundHex: string;
+      suggestedRatio: number;
+      targetStandard: string;
+      cssSnippet: string;
+    };
+    approvedContrastFix?: {
+      foregroundHex: string;
+      backgroundHex: string;
+      ratio: number;
+      approvedAt: string;
+    };
+    [key: string]: unknown;
+  };
 }
 
 export interface InteractionContract {
@@ -170,6 +313,9 @@ export interface AIInsightRecord {
   recommendedApproach: string;
   caveats: string[];
   generatedAt: string;
+  mergedOccurrenceCount?: number;
+  affectedSelectors?: string[];
+  supportingEvidenceRefs?: Array<Record<string, unknown>>;
 }
 
 export interface ScreenReaderNode {
@@ -261,6 +407,21 @@ export interface VerificationCheckResult {
   failureDetails?: string;
   beforeSummary?: string;
   afterSummary?: string;
+  beforeScreenshot?: {
+    storagePath: string;
+    apiPath: string;
+    filename: string;
+    assessmentId: string;
+    stage: string;
+  };
+  afterScreenshot?: {
+    storagePath: string;
+    apiPath: string;
+    filename: string;
+    assessmentId: string;
+    stage: string;
+  };
+  screenshotUnavailableReason?: string;
 }
 
 export interface VerificationRun {
@@ -337,4 +498,82 @@ export interface WorkspaceOverviewData {
   verifiedRepairsCount: number;
   recentAssessments: AssessmentRecord[];
   recentActivity: ActivityEvent[];
+  trends?: Array<{
+    assessmentId: string;
+    projectId: string;
+    projectName: string;
+    targetLabel: string;
+    date: string;
+    issueCount: number;
+    criticalCount: number;
+    seriousCount: number;
+  }>;
+}
+
+export interface ResearchEvaluationMetrics {
+  generatedAt: string;
+  dataSourceNote: string;
+  counts: {
+    projectsCount: number;
+    assessmentsTotal: number;
+    assessmentsCompleted: number;
+    issuesRawStored: number;
+    issuesNormalizedUnique: number;
+    duplicateIssuesMergedPct: number;
+    aiInsightsStored: number;
+    aiInsightsUniqueSignatures: number;
+    duplicateInsightsReducedPct: number;
+    repairProposalsTotal: number;
+    repairDecisionsApproved: number;
+    repairDecisionsRejected: number;
+    repairAcceptanceRatePct: number | null;
+    verificationRunsTotal: number;
+    verificationPassedCount: number;
+    verificationSuccessRatePct: number | null;
+    regressionsIntroducedCount: number;
+    falsePositiveCount: number;
+    falsePositiveRatePct: number | null;
+    keyboardFailuresDetected: number;
+    screenReaderAvgTreeNodes: number | null;
+    pagesScannedTotal: number;
+    avgAssessmentDurationMs: number | null;
+  };
+  beforeAfterComparisons: Array<{
+    projectId: string;
+    projectName: string;
+    baselineAssessmentId: string;
+    latestAssessmentId: string;
+    baselineIssuesCount: number;
+    latestIssuesCount: number;
+    resolvedCount: number;
+    netReductionPct: number;
+  }>;
+}
+
+export interface HumanAccessibilityFeedback {
+  id: string;
+  assistiveTechGroup: string;
+  taskOutcome: 'completed_easily' | 'completed_with_difficulty' | 'blocked';
+  barrierSeverity: IssueSeverity;
+  pageOrStep: string;
+  feedbackNotes: string;
+  consentConfirmed: boolean;
+  piiStored: boolean;
+  createdAt: string;
+}
+
+export interface ScanScheduleRecord {
+  id: string;
+  eventId: string;
+  projectId: string;
+  projectName: string;
+  targetUrl: string;
+  wcagLevel: '2.1-AA' | '2.2-AA' | '2.2-AAA';
+  frequency: 'daily' | 'weekly';
+  alertEmail?: string;
+  lastRunAt?: string;
+  executionMode?: 'manual_trigger_only';
+  automaticSchedulingActive?: boolean;
+  emailAlertsOperational?: boolean;
+  createdAt: string;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Hammer,
@@ -22,6 +22,7 @@ import { Skeleton } from '@/components/ui/Skeleton';
 import { isArrayEmpty, useBackendResource } from '@/hooks/useBackendResource';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/useToast';
+import { fetchProtectedAssetBlobUrl } from '@/services/apiClient';
 import { repairsService } from '@/services/repairsService';
 import { verificationService } from '@/services/verificationService';
 import { useAppState } from '@/state/AppStateContext';
@@ -77,7 +78,8 @@ const OUTCOME_LABELS: Record<VerificationOutcome, string> = {
 
 function statusTone(status: VerificationStatus) {
   if (status === 'passed') return 'emerald' as const;
-  if (status === 'failed') return 'rose' as const;
+  if (status === 'failed' || status === 'blocked') return 'rose' as const;
+  if (status === 'inconclusive') return 'amber' as const;
   if (status === 'running') return 'indigo' as const;
   return 'neutral' as const;
 }
@@ -253,6 +255,12 @@ export function VerificationCentrePage() {
                     <p className="mt-1 text-xs text-slate-300">
                       {c.beforeSummary ?? 'Baseline captured prior to patch.'}
                     </p>
+                    {c.beforeScreenshot?.apiPath && (
+                      <VerificationStageScreenshot
+                        apiPath={c.beforeScreenshot.apiPath}
+                        alt="Pre-repair rendered baseline screenshot"
+                      />
+                    )}
                   </div>
                   <div>
                     <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
@@ -261,7 +269,18 @@ export function VerificationCentrePage() {
                     <p className="mt-1 text-xs text-slate-300">
                       {c.afterSummary ?? 'Post-patch run output.'}
                     </p>
+                    {c.afterScreenshot?.apiPath && (
+                      <VerificationStageScreenshot
+                        apiPath={c.afterScreenshot.apiPath}
+                        alt="Post-repair verification screenshot"
+                      />
+                    )}
                   </div>
+                  {c.screenshotUnavailableReason && (
+                    <p className="md:col-span-2 text-[11px] text-amber-300/90">
+                      <strong>Comparison Screenshot Status:</strong> {c.screenshotUnavailableReason}
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
@@ -279,5 +298,34 @@ export function VerificationCentrePage() {
         </CardContent>
       </Card>
     </PageTransition>
+  );
+}
+
+function VerificationStageScreenshot({ apiPath, alt }: { apiPath: string; alt: string }) {
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    let url: string | null = null;
+    void fetchProtectedAssetBlobUrl(apiPath).then((res) => {
+      if (!active) {
+        if (res) URL.revokeObjectURL(res);
+        return;
+      }
+      url = res;
+      setBlobUrl(res);
+    });
+    return () => {
+      active = false;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [apiPath]);
+
+  if (!blobUrl) return null;
+  return (
+    <img
+      src={blobUrl}
+      alt={alt}
+      className="mt-2 max-h-44 w-full rounded-lg border border-slate-800 object-contain"
+    />
   );
 }

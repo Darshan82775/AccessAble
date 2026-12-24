@@ -72,6 +72,14 @@ export function NewAssessmentPage() {
   const [viewportPreset, setViewportPreset] = useState<'desktop' | 'mobile' | 'both'>('both');
   const [includeKeyboardAudit, setIncludeKeyboardAudit] = useState(true);
   const [includeScreenReaderSnapshot, setIncludeScreenReaderSnapshot] = useState(true);
+  const [crawlMaxPages, setCrawlMaxPages] = useState(1);
+  const [crawlDepth, setCrawlDepth] = useState(2);
+  const [respectRobotsTxt, setRespectRobotsTxt] = useState(true);
+  const [enableAuthScan, setEnableAuthScan] = useState(false);
+  const [authLoginUrl, setAuthLoginUrl] = useState('');
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authSuccessIndicator, setAuthSuccessIndicator] = useState('');
 
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -284,6 +292,20 @@ export function NewAssessmentPage() {
       }
     }
 
+    if (sourceType === 'url' && enableAuthScan) {
+      if (!authUsername.trim() || !authPassword) {
+        setFormError('Enter both test-account username and password to scan behind login, or disable authenticated scanning.');
+        return;
+      }
+      if (authLoginUrl.trim()) {
+        const loginUrlCheck = validateAssessmentUrl(authLoginUrl);
+        if (!loginUrlCheck.valid) {
+          setFormError(loginUrlCheck.error ?? 'Invalid Login URL.');
+          return;
+        }
+      }
+    }
+
     setSubmitting(true);
     try {
       const matchedProjectId =
@@ -327,6 +349,22 @@ export function NewAssessmentPage() {
                 includeKeyboardAudit,
                 includeScreenReaderSnapshot,
                 viewportPreset,
+                crawlConfig:
+                  crawlMaxPages > 1
+                    ? {
+                        maxPages: crawlMaxPages,
+                        crawlDepth,
+                        respectRobotsTxt,
+                      }
+                    : undefined,
+                authConfig: enableAuthScan
+                  ? {
+                      loginUrl: authLoginUrl.trim() || undefined,
+                      username: authUsername.trim(),
+                      password: authPassword,
+                      successIndicator: authSuccessIndicator.trim() || undefined,
+                    }
+                  : undefined,
               });
 
       if (!response.ok) {
@@ -562,6 +600,137 @@ export function NewAssessmentPage() {
                       <code className="font-mono text-slate-300">http://</code> and be reachable by
                       the Playwright audit worker.
                     </p>
+                  </div>
+
+                  {/* Section 2A: Multi-Page Crawl Settings */}
+                  <div className="space-y-3 rounded-lg border border-slate-800 bg-[#060913]/70 p-3.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <p className="font-medium text-slate-200">Multi-Page Website Crawl</p>
+                        <p className="text-[11px] text-slate-400">
+                          Discovers routes via sitemap.xml and internal links while respecting robots.txt.
+                        </p>
+                      </div>
+                      <Badge tone="neutral">{crawlMaxPages} page{crawlMaxPages > 1 ? 's' : ''}</Badge>
+                    </div>
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <div>
+                        <label htmlFor="crawl-max-pages" className="mb-1 block text-[11px] text-slate-300">
+                          Max Pages (1–8)
+                        </label>
+                        <Select
+                          value={String(crawlMaxPages)}
+                          onValueChange={(v) => setCrawlMaxPages(Number(v))}
+                        >
+                          <SelectTrigger id="crawl-max-pages">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="1">1 page (Entry URL only)</SelectItem>
+                            <SelectItem value="3">Up to 3 pages</SelectItem>
+                            <SelectItem value="5">Up to 5 pages</SelectItem>
+                            <SelectItem value="8">Up to 8 pages</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div>
+                        <label htmlFor="crawl-depth" className="mb-1 block text-[11px] text-slate-300">
+                          Max Link Depth
+                        </label>
+                        <Select
+                          value={String(crawlDepth)}
+                          onValueChange={(v) => setCrawlDepth(Number(v))}
+                          disabled={crawlMaxPages === 1}
+                        >
+                          <SelectTrigger id="crawl-depth">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value="1">Depth 1</SelectItem>
+                            <SelectItem value="2">Depth 2</SelectItem>
+                            <SelectItem value="3">Depth 3</SelectItem>
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-4">
+                        <span className="text-[11px] text-slate-300">Respect robots.txt</span>
+                        <Switch
+                          checked={respectRobotsTxt}
+                          onCheckedChange={setRespectRobotsTxt}
+                          disabled={crawlMaxPages === 1}
+                          aria-label="Respect robots.txt during multi-page crawl"
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Section 2C: Scan Behind Login (Ephemeral Test Credentials) */}
+                  <div className="space-y-3 rounded-lg border border-slate-800 bg-[#060913]/70 p-3.5 text-xs">
+                    <div className="flex items-center justify-between gap-3">
+                      <div>
+                        <p className="font-medium text-slate-200">Scan Behind Login (Test Account)</p>
+                        <p className="text-[11px] text-slate-400">
+                          Authenticates an isolated browser session once. Credentials are held in memory only and never logged or stored.
+                        </p>
+                      </div>
+                      <Switch
+                        checked={enableAuthScan}
+                        onCheckedChange={setEnableAuthScan}
+                        aria-label="Enable authenticated login workflow"
+                      />
+                    </div>
+                    {enableAuthScan && (
+                      <div className="grid gap-3 pt-1 sm:grid-cols-2">
+                        <div>
+                          <label htmlFor="auth-login-url" className="mb-1 block text-[11px] text-slate-300">
+                            Login Page URL (optional if same as Target URL)
+                          </label>
+                          <Input
+                            id="auth-login-url"
+                            type="url"
+                            value={authLoginUrl}
+                            onChange={(e) => setAuthLoginUrl(e.target.value)}
+                            placeholder="https://portal.example/login"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="auth-success-selector" className="mb-1 block text-[11px] text-slate-300">
+                            Post-Login Verification Selector (optional)
+                          </label>
+                          <Input
+                            id="auth-success-selector"
+                            value={authSuccessIndicator}
+                            onChange={(e) => setAuthSuccessIndicator(e.target.value)}
+                            placeholder="e.g. nav[aria-label='Dashboard'], #logout-btn"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="auth-username" className="mb-1 block text-[11px] text-slate-300">
+                            Test Account Username / Email <span className="text-rose-400">*</span>
+                          </label>
+                          <Input
+                            id="auth-username"
+                            value={authUsername}
+                            onChange={(e) => setAuthUsername(e.target.value)}
+                            autoComplete="off"
+                            placeholder="student.demo@example.edu"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="auth-password" className="mb-1 block text-[11px] text-slate-300">
+                            Test Account Password <span className="text-rose-400">*</span>
+                          </label>
+                          <Input
+                            id="auth-password"
+                            type="password"
+                            value={authPassword}
+                            onChange={(e) => setAuthPassword(e.target.value)}
+                            autoComplete="new-password"
+                            placeholder="Temporary test password"
+                          />
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </TabsContent>
 

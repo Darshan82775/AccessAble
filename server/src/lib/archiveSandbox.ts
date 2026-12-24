@@ -18,6 +18,8 @@ export interface WorkspaceInspection {
   serveRoot: string;
   hasPackageJson: boolean;
   hasBuildScript: boolean;
+  hasCompiledDist: boolean;
+  usesUnbuiltModuleEntry: boolean;
   entryHtmlPath?: string;
 }
 
@@ -159,7 +161,6 @@ export async function inspectExtractedProject(projectRoot: string): Promise<Work
   for (const [candidate, serveRoot] of [
     [distIndex, path.join(projectRoot, 'dist')],
     [buildIndex, path.join(projectRoot, 'build')],
-    [rootIndex, projectRoot],
   ] as const) {
     try {
       await fs.access(candidate);
@@ -169,6 +170,8 @@ export async function inspectExtractedProject(projectRoot: string): Promise<Work
         serveRoot,
         hasPackageJson,
         hasBuildScript,
+        hasCompiledDist: true,
+        usesUnbuiltModuleEntry: false,
         entryHtmlPath: candidate,
       };
     } catch {
@@ -176,11 +179,36 @@ export async function inspectExtractedProject(projectRoot: string): Promise<Work
     }
   }
 
+  try {
+    await fs.access(rootIndex);
+    const rootHtml = await fs.readFile(rootIndex, 'utf8');
+    const usesUnbuiltModuleEntry =
+      /<script\b[^>]*\btype\s*=\s*["']module["'][^>]*\bsrc\s*=\s*["'][^"']*\.(tsx?|jsx)\b/i.test(
+        rootHtml,
+      );
+    if (framework === 'unknown' && !usesUnbuiltModuleEntry) {
+      framework = 'static-html';
+    }
+    return {
+      framework,
+      serveRoot: projectRoot,
+      hasPackageJson,
+      hasBuildScript,
+      hasCompiledDist: false,
+      usesUnbuiltModuleEntry,
+      entryHtmlPath: rootIndex,
+    };
+  } catch {
+    // No root index.html
+  }
+
   return {
     framework,
     serveRoot: projectRoot,
     hasPackageJson,
     hasBuildScript,
+    hasCompiledDist: false,
+    usesUnbuiltModuleEntry: false,
   };
 }
 
@@ -305,10 +333,38 @@ export async function locateIssueInSource(
 ): Promise<{ filePath: string; lineNumber: number } | null> {
   const candidateTokens: string[] = [];
   const idMatch = /#([A-Za-z0-9_-]+)/.exec(selector);
-  if (idMatch) candidateTokens.push(`id="${idMatch[1]}"`, `id='${idMatch[1]}'`);
+  if (idMatch) {
+    candidateTokens.push(`id="${idMatch[1]}"`, `id='${idMatch[1]}'`);
+  }
+
+  const ariaMatch = /\baria-label\s*=\s*["']([^"']{3,60})["']/i.exec(domSnippet);
+  if (ariaMatch?.[1]) candidateTokens.push(ariaMatch[1]);
+
+  const altMatch = /\balt\s*=\s*["']([^"']{3,60})["']/i.exec(domSnippet);
+  if (altMatch?.[1]) candidateTokens.push(altMatch[1]);
 
   const snippetSample = domSnippet.trim().slice(0, 60);
-  if (snippetSample.length >= 8) candidateTokens.push(snippetSample);
+  if (snippetSample.length >= 8) {
+    candidateTokens.push(snippetSample);
+    // JSX uses className= where compiled DOM uses class=
+    if (snippetSample.includes('class=')) {
+      candidateTokens.push(snippetSample.replace(/\bclass=/g, 'className=').slice(0, 60));
+    }
+  }
+
+  // Fallback on src=/href=/name= attributes, selector class names, or compact tag tokens for short DOM snippets (< 8 chars such as <img>)
+  const attrValMatch = /\b(?:src|href|name|placeholder|role)\s*=\s*["']([^"']{3,60})["']/i.exec(domSnippet);
+  if (attrValMatch?.[1]) candidateTokens.push(attrValMatch[1]);
+
+  const classMatch = /\.([A-Za-z0-9_-]{3,})/.exec(selector);
+  if (classMatch?.[1]) candidateTokens.push(classMatch[1]);
+
+  if (candidateTokens.length === 0) {
+    const tagMatch = /^<([a-z][a-z0-9-]*)/i.exec(snippetSample) ?? /^([a-z][a-z0-9-]*)/i.exec(selector);
+    if (tagMatch?.[1]) {
+      candidateTokens.push(`<${tagMatch[1].toLowerCase()}`);
+    }
+  }
 
   if (candidateTokens.length === 0) return null;
 

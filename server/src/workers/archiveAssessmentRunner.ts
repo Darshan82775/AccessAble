@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import {
   createIsolatedTempDir,
   extractZipSafely,
@@ -8,6 +9,7 @@ import {
   runIsolatedBuild,
   startEphemeralStaticServer,
 } from '../lib/archiveSandbox.ts';
+import { normalizeAndDeduplicateIssues } from '../lib/issueNormalization.ts';
 import {
   formatMemoryForLog,
   registerTempPath,
@@ -17,8 +19,38 @@ import {
 } from '../lib/heavyJobController.ts';
 import { persistInteractionContractRuns } from '../lib/persistContracts.ts';
 import { persistAssessmentAIInsights } from '../lib/persistInsights.ts';
+import {
+  uploadAssessmentStageScreenshot,
+  uploadIssueScreenshotsToStorage,
+} from '../lib/screenshotStorage.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
-import { runAccessibilityScan, type WcagTarget } from './accessibilityScanner.ts';
+import {
+  runAccessibilityScan,
+  type ScanExecutionResult,
+  type ScannedIssue,
+  type WcagTarget,
+} from './accessibilityScanner.ts';
+import {
+  analyzeRepositorySourceAccessibility,
+  buildModeCapabilities,
+  type ScanCoverageTelemetry,
+} from './sourceAccessibilityAnalyzer.ts';
+
+export type KeyboardAuditStatus = 'completed' | 'partial' | 'unsupported_source_only' | 'not_run';
+
+export function computeKeyboardAuditStatus(params: {
+  requested: boolean;
+  isGenuinelyRendered: boolean;
+  keyboardAudit?: { tabSequence: unknown[]; shiftTabVerified: boolean } | null;
+}): KeyboardAuditStatus {
+  if (!params.requested) return 'not_run';
+  if (!params.isGenuinelyRendered) return 'unsupported_source_only';
+  if (!params.keyboardAudit) return 'not_run';
+  if (!params.keyboardAudit.shiftTabVerified || params.keyboardAudit.tabSequence.length === 0) {
+    return 'partial';
+  }
+  return 'completed';
+}
 
 export async function executeArchiveAssessmentJob(params: {
   assessmentId: string;
@@ -27,7 +59,10 @@ export async function executeArchiveAssessmentJob(params: {
   zipBuffer?: Uint8Array;
   zipFilePath?: string;
   archiveLabel: string;
+  repositorySlug?: string;
+  branch?: string;
   wcagLevel: WcagTarget;
+  includeKeyboardAudit?: boolean;
   includeScreenReaderSnapshot?: boolean;
 }): Promise<void> {
   const db = getSupabaseServiceClient();
@@ -86,31 +121,93 @@ export async function executeArchiveAssessmentJob(params: {
           throwIfShuttingDown('archive_build');
           let inspection = await inspectExtractedProject(projectRoot);
 
-          if (inspection.hasPackageJson && inspection.hasBuildScript && !inspection.entryHtmlPath) {
+          const hasNodeModules = await fs
+            .stat(path.join(projectRoot, 'node_modules'))
+            .then((s) => s.isDirectory())
+            .catch(() => false);
+
+          const sourceAnalysis = await analyzeRepositorySourceAccessibility(
+            projectRoot,
+            params.repositorySlug
+              ? `https://github.com/${params.repositorySlug}`
+              : `archive://${params.archiveLabel}`,
+          );
+
+          const limitations: string[] = [...sourceAnalysis.limitations];
+          let buildAttemptedAndSucceeded = false;
+
+          if (
+            inspection.hasPackageJson &&
+            inspection.hasBuildScript &&
+            !inspection.hasCompiledDist &&
+            hasNodeModules
+          ) {
             const buildRes = await runIsolatedBuild(projectRoot);
-            if (!buildRes.ok) {
-              throw new Error(buildRes.output);
+            if (buildRes.ok) {
+              buildAttemptedAndSucceeded = true;
+              inspection = await inspectExtractedProject(projectRoot);
+            } else {
+              limitations.push(
+                `Isolated build did not complete (${buildRes.output.slice(0, 160)}); falling back to static source & HTML analysis.`,
+              );
             }
-            inspection = await inspectExtractedProject(projectRoot);
+          } else if (
+            inspection.hasPackageJson &&
+            inspection.usesUnbuiltModuleEntry &&
+            !inspection.hasCompiledDist
+          ) {
+            limitations.push(
+              hasNodeModules
+                ? 'Repository relies on an uncompiled module entrypoint without pre-built dist/ output; runtime SPA bundle checks are partial.'
+                : 'Repository does not commit pre-built dist/ output or node_modules (network npm install is disabled in the isolated sandbox). UI components (.jsx/.tsx/.html) were analyzed statically, while Playwright audited the root entry HTML shell.',
+            );
           }
 
-          if (!inspection.entryHtmlPath) {
+          if (!inspection.entryHtmlPath && sourceAnalysis.filesScanned === 0) {
             throw new Error(
-              'No index.html entry point found (and no pre-built dist/ or build/ output detected).',
+              'No index.html entry point or analyzable UI source files (.html/.jsx/.tsx/.vue/.svelte) found in this archive or repository.',
             );
           }
 
           throwIfShuttingDown('archive_scan');
-          staticServer = await startEphemeralStaticServer(inspection.serveRoot);
-          const scanResult = await runAccessibilityScan({
-            targetUrl: staticServer.url,
-            wcagLevel: params.wcagLevel,
-            includeScreenReaderSnapshot: params.includeScreenReaderSnapshot ?? true,
-            assessmentId: params.assessmentId,
+          let scanResult: ScanExecutionResult | null = null;
+          const wantsKeyboardAudit = params.includeKeyboardAudit !== false;
+          const isGenuinelyRendered =
+            Boolean(inspection.entryHtmlPath) &&
+            (!inspection.usesUnbuiltModuleEntry ||
+              inspection.hasCompiledDist ||
+              buildAttemptedAndSucceeded);
+
+          if (inspection.entryHtmlPath) {
+            staticServer = await startEphemeralStaticServer(inspection.serveRoot);
+            scanResult = await runAccessibilityScan({
+              targetUrl: staticServer.url,
+              wcagLevel: params.wcagLevel,
+              includeKeyboardAudit: wantsKeyboardAudit && isGenuinelyRendered,
+              includeScreenReaderSnapshot: params.includeScreenReaderSnapshot ?? true,
+              assessmentId: params.assessmentId,
+            });
+          } else {
+            limitations.push(
+              'No static index.html entry file found for browser launch; accessibility findings reflect static HTML/JSX/TSX source analysis only.',
+            );
+          }
+
+          if (wantsKeyboardAudit && !isGenuinelyRendered) {
+            limitations.push(
+              'Keyboard interaction testing marked unsupported (source-only): project requires compiled build output (dist/) before live Tab/Shift+Tab traversal can execute.',
+            );
+          }
+
+          const keyboardAudit = isGenuinelyRendered ? scanResult?.keyboardAudit : undefined;
+          const keyboardAuditStatus = computeKeyboardAuditStatus({
+            requested: wantsKeyboardAudit,
+            isGenuinelyRendered,
+            keyboardAudit,
           });
 
-          const mappedIssues = await Promise.all(
-            scanResult.issues.map(async (issue) => {
+          const browserIssues = await Promise.all(
+            (scanResult?.issues ?? []).map(async (issue) => {
               const loc = await locateIssueInSource(projectRoot, issue.domSnippet, issue.selector);
               return {
                 ...issue,
@@ -119,6 +216,56 @@ export async function executeArchiveAssessmentJob(params: {
               };
             }),
           );
+
+          const rawCombinedIssues: Array<
+            ScannedIssue & { filePath?: string; lineNumber?: number }
+          > = [...browserIssues, ...sourceAnalysis.issues];
+
+          const mappedIssues = normalizeAndDeduplicateIssues(rawCombinedIssues);
+          mappedIssues.sort((a, b) => b.priorityScore - a.priorityScore);
+
+          const rulesExecuted = Array.from(
+            new Set([
+              ...(scanResult?.rulesExecuted ?? []),
+              ...sourceAnalysis.rulesExecuted,
+            ]),
+          );
+          const pagesScanned = scanResult ? 1 : 0;
+          const pagesDiscovered = inspection.entryHtmlPath ? 1 : 0;
+          const totalElementsInspected =
+            (scanResult?.elementsInspected ?? 0) + sourceAnalysis.elementsInspected;
+
+          const scanCoverage: ScanCoverageTelemetry = {
+            repositorySlug: params.repositorySlug,
+            branch: params.branch,
+            archiveLabel: params.archiveLabel,
+            filesDiscovered: sourceAnalysis.filesDiscovered,
+            filesScanned: sourceAnalysis.filesScanned,
+            filesSkippedCount: sourceAnalysis.filesSkippedCount,
+            filesSkipped: sourceAnalysis.filesSkipped,
+            scannedFiles: sourceAnalysis.scannedFiles.slice(0, 60),
+            pagesDiscovered,
+            pagesScanned,
+            rulesExecuted,
+            elementsInspected: totalElementsInspected,
+            completionStatus:
+              mappedIssues.length === 0
+                ? 'no_issues_found'
+                : limitations.length > 0 && !buildAttemptedAndSucceeded && !inspection.hasCompiledDist
+                  ? 'partial_static_source'
+                  : 'complete',
+            limitations,
+            modeCapabilities: buildModeCapabilities({
+              mode: params.repositorySlug ? 'github' : 'archive',
+              isRendered: isGenuinelyRendered,
+              pagesScanned,
+              keyboardStatus: keyboardAuditStatus,
+              screenReaderIncluded: params.includeScreenReaderSnapshot !== false,
+              screenshotsCaptured:
+                isGenuinelyRendered &&
+                mappedIssues.some((i) => Boolean(i._pendingScreenshotBuffer)),
+            }),
+          };
 
           let insertedIssues: Array<{
             id: string;
@@ -131,7 +278,42 @@ export async function executeArchiveAssessmentJob(params: {
             page_url: string | null;
           }> = [];
 
+          if (isGenuinelyRendered && scanResult?.baselineScreenshotBuffer) {
+            const baseBuf = scanResult.baselineScreenshotBuffer;
+            delete scanResult.baselineScreenshotBuffer;
+            const baseUpload = await uploadAssessmentStageScreenshot({
+              userId: params.userId,
+              assessmentId: params.assessmentId,
+              stage: 'original_assessment',
+              filename: 'original_assessment.jpg',
+              buffer: baseBuf,
+              pageUrl: scanResult.pageUrl,
+              dbClient: db,
+            });
+            if (baseUpload.meta) {
+              (scanCoverage as unknown as Record<string, unknown>).baselineScreenshot =
+                baseUpload.meta;
+            }
+          }
+
           if (mappedIssues.length > 0) {
+            if (!isGenuinelyRendered) {
+              for (const issue of mappedIssues) {
+                delete issue._pendingScreenshotBuffer;
+                if (!issue.evidence.screenshot && !issue.evidence.screenshotReason) {
+                  issue.evidence.screenshotReason =
+                    'Screenshot not captured: unbuilt source-only project without rendered browser DOM.';
+                }
+              }
+            } else {
+              await uploadIssueScreenshotsToStorage({
+                userId: params.userId,
+                assessmentId: params.assessmentId,
+                issues: mappedIssues,
+                stage: 'issue_highlighted',
+                dbClient: db,
+              });
+            }
             const { data: rows, error: insertErr } = await db
               .from('issues')
               .insert(
@@ -168,7 +350,7 @@ export async function executeArchiveAssessmentJob(params: {
             insertedIssues = rows ?? [];
           }
 
-          if (params.includeScreenReaderSnapshot !== false) {
+          if (params.includeScreenReaderSnapshot !== false && scanResult) {
             if (scanResult.screenReaderSnapshot.captureStatus === 'failed') {
               throw new Error(
                 scanResult.screenReaderSnapshot.captureError ||
@@ -193,7 +375,7 @@ export async function executeArchiveAssessmentJob(params: {
           await persistInteractionContractRuns({
             assessmentId: params.assessmentId,
             userId: params.userId,
-            contracts: scanResult.interactionContracts,
+            contracts: scanResult?.interactionContracts ?? [],
             insertedIssues,
           });
 
@@ -213,8 +395,8 @@ export async function executeArchiveAssessmentJob(params: {
             .update({
               status: 'completed',
               framework_detected: inspection.framework,
-              axe_version: scanResult.axeVersion,
-              playwright_version: scanResult.playwrightVersion,
+              axe_version: scanResult?.axeVersion ?? 'static-source-analyzer',
+              playwright_version: scanResult?.playwrightVersion ?? 'not-invoked-static-source',
               completed_at: new Date().toISOString(),
             })
             .eq('id', params.assessmentId);
@@ -223,8 +405,13 @@ export async function executeArchiveAssessmentJob(params: {
             user_id: params.userId,
             project_id: params.projectId,
             event_type: 'assessment',
-            summary: `Completed archive scan (${params.archiveLabel}, ${inspection.framework}): ${mappedIssues.length} finding(s)`,
-            metadata: { assessmentId: params.assessmentId },
+            summary: `Completed archive scan (${params.archiveLabel}, ${inspection.framework}): ${mappedIssues.length} finding(s) across ${sourceAnalysis.filesScanned} file(s)`,
+            metadata: {
+              assessmentId: params.assessmentId,
+              scanCoverage,
+              keyboardAudit: keyboardAudit ?? null,
+              keyboardAuditStatus,
+            },
           });
 
           console.log(

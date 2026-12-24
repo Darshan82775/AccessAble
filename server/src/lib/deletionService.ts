@@ -1,8 +1,12 @@
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { HttpError } from '../middleware/errorHandler.ts';
+import {
+  listAssessmentScreenshotPaths,
+  SCREENSHOT_BUCKET,
+} from './screenshotStorage.ts';
 
 export interface StorageObjectRemovalTarget {
-  bucket: 'project-archives' | 'reports';
+  bucket: 'project-archives' | 'reports' | 'issue-screenshots';
   path: string;
 }
 
@@ -29,7 +33,7 @@ export async function removeStorageObjectsSafely(
 ): Promise<number> {
   if (targets.length === 0) return 0;
 
-  const byBucket = new Map<'project-archives' | 'reports', Set<string>>();
+  const byBucket = new Map<'project-archives' | 'reports' | 'issue-screenshots', Set<string>>();
   for (const item of targets) {
     if (!item.path) continue;
     const existing = byBucket.get(item.bucket) ?? new Set<string>();
@@ -130,6 +134,13 @@ export async function deleteProjectPermanently(params: {
     for (const r of reportRows ?? []) {
       if (typeof r.storage_path === 'string' && r.storage_path) {
         storageTargets.push({ bucket: 'reports', path: r.storage_path });
+      }
+    }
+
+    for (const aId of assessmentIds) {
+      const screenshotPaths = await listAssessmentScreenshotPaths(db, userId, aId);
+      for (const sPath of screenshotPaths) {
+        storageTargets.push({ bucket: SCREENSHOT_BUCKET, path: sPath });
       }
     }
   }
@@ -256,6 +267,11 @@ export async function deleteAssessmentPermanently(params: {
     if (typeof r.storage_path === 'string' && r.storage_path) {
       storageTargets.push({ bucket: 'reports', path: r.storage_path });
     }
+  }
+
+  const screenshotPaths = await listAssessmentScreenshotPaths(db, userId, assessmentId);
+  for (const sPath of screenshotPaths) {
+    storageTargets.push({ bucket: SCREENSHOT_BUCKET, path: sPath });
   }
 
   const deletedStorageObjects = await removeStorageObjectsSafely(db, storageTargets);

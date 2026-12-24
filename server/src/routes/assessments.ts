@@ -149,6 +149,24 @@ const createUrlOrGithubSchema = z.discriminatedUnion('sourceType', [
     includeKeyboardAudit: z.boolean().default(true),
     includeScreenReaderSnapshot: z.boolean().default(true),
     viewportPreset: z.enum(['desktop', 'mobile', 'both']).default('both'),
+    crawlConfig: z
+      .object({
+        maxPages: z.number().int().min(1).max(8).default(1),
+        crawlDepth: z.number().int().min(1).max(3).default(2),
+        respectRobotsTxt: z.boolean().default(true),
+      })
+      .optional(),
+    authConfig: z
+      .object({
+        loginUrl: z.string().trim().url().optional(),
+        username: z.string().min(1).max(200),
+        password: z.string().min(1).max(200),
+        usernameSelector: z.string().trim().max(200).optional(),
+        passwordSelector: z.string().trim().max(200).optional(),
+        submitSelector: z.string().trim().max(200).optional(),
+        successIndicator: z.string().trim().max(200).optional(),
+      })
+      .optional(),
   }),
   z.object({
     sourceType: z.literal('github'),
@@ -211,6 +229,243 @@ assessmentsRouter.get('/', async (req: AuthenticatedRequest, res, next) => {
   }
 });
 
+// Section 3.6: Scheduled accessibility scans & optional email alert preferences
+assessmentsRouter.get('/schedules', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const db = getSupabaseServiceClient()!;
+    const { data, error } = await db
+      .from('activity_events')
+      .select('id, project_id, summary, metadata, created_at')
+      .eq('user_id', req.userId!)
+      .eq('event_type', 'assessment')
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) throw new HttpError(500, 'SERVER_ERROR', error.message);
+
+    const schedules = (data ?? [])
+      .map((row) => {
+        const meta = (row.metadata ?? {}) as {
+          scanSchedule?: {
+            id: string;
+            projectName: string;
+            targetUrl: string;
+            wcagLevel: '2.1-AA' | '2.2-AA' | '2.2-AAA';
+            frequency: 'daily' | 'weekly';
+            alertEmail?: string;
+            lastRunAt?: string;
+            deleted?: boolean;
+          };
+        };
+        if (!meta.scanSchedule || meta.scanSchedule.deleted) return null;
+        return {
+          eventId: row.id,
+          projectId: row.project_id,
+          createdAt: row.created_at,
+          executionMode: 'manual_trigger_only',
+          automaticSchedulingActive: false,
+          emailAlertsOperational: false,
+          ...meta.scanSchedule,
+        };
+      })
+      .filter(Boolean);
+
+    res.json(schedules);
+  } catch (err) {
+    next(err);
+  }
+});
+
+assessmentsRouter.post('/schedules', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const body = z
+      .object({
+        projectName: z.string().trim().min(1).max(120),
+        targetUrl: z.string().trim().url(),
+        wcagLevel: z.enum(['2.1-AA', '2.2-AA', '2.2-AAA']).default('2.2-AA'),
+        frequency: z.enum(['daily', 'weekly']).default('weekly'),
+        alertEmail: z.string().trim().email().optional(),
+      })
+      .parse(req.body);
+
+    const ssrf = await validatePublicAssessmentUrl(body.targetUrl);
+    if (!ssrf.allowed || !ssrf.normalizedUrl) {
+      throw new HttpError(422, 'VALIDATION_ERROR', ssrf.reason ?? 'Target URL failed SSRF check.');
+    }
+
+    const db = getSupabaseServiceClient()!;
+    const userId = req.userId!;
+    const project = await findOrCreateUrlProject({
+      db,
+      userId,
+      projectName: body.projectName,
+      targetUrl: ssrf.normalizedUrl,
+    });
+
+    const scheduleId = randomUUID();
+    const { data: ev, error } = await db
+      .from('activity_events')
+      .insert({
+        user_id: userId,
+        project_id: project.id,
+        event_type: 'assessment',
+        summary: `Saved manual monitoring preset (${body.frequency} cadence label, manual trigger only) for ${ssrf.normalizedUrl}`,
+        metadata: {
+          scanSchedule: {
+            id: scheduleId,
+            projectName: project.name,
+            targetUrl: ssrf.normalizedUrl,
+            wcagLevel: body.wcagLevel,
+            frequency: body.frequency,
+            alertEmail: body.alertEmail,
+          },
+        },
+      })
+      .select('id, created_at')
+      .single();
+
+    if (error || !ev) {
+      throw new HttpError(500, 'SERVER_ERROR', error?.message ?? 'Failed to save schedule.');
+    }
+
+    res.status(201).json({
+      id: scheduleId,
+      eventId: ev.id,
+      projectId: project.id,
+      projectName: project.name,
+      targetUrl: ssrf.normalizedUrl,
+      wcagLevel: body.wcagLevel,
+      frequency: body.frequency,
+      alertEmail: body.alertEmail,
+      createdAt: ev.created_at,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+assessmentsRouter.post('/schedules/:scheduleId/trigger', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const db = getSupabaseServiceClient()!;
+    const userId = req.userId!;
+    const { data: events, error } = await db
+      .from('activity_events')
+      .select('id, project_id, metadata')
+      .eq('user_id', userId)
+      .eq('event_type', 'assessment')
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) throw new HttpError(500, 'SERVER_ERROR', error.message);
+
+    const matched = (events ?? []).find((row) => {
+      const meta = row.metadata as { scanSchedule?: { id?: string; deleted?: boolean } } | null;
+      return meta?.scanSchedule?.id === req.params.scheduleId && !meta.scanSchedule.deleted;
+    });
+
+    const sched = (matched?.metadata as {
+      scanSchedule?: {
+        id: string;
+        projectName: string;
+        targetUrl: string;
+        wcagLevel: '2.1-AA' | '2.2-AA' | '2.2-AAA';
+        frequency: 'daily' | 'weekly';
+        alertEmail?: string;
+      };
+    } | null)?.scanSchedule;
+
+    if (!matched || !sched) {
+      throw new HttpError(404, 'NOT_FOUND', 'Scheduled scan not found.');
+    }
+
+    const { data: assessment, error: assessErr } = await db
+      .from('assessments')
+      .insert({
+        project_id: matched.project_id,
+        user_id: userId,
+        source_type: 'url',
+        target_label: sched.targetUrl,
+        wcag_level: sched.wcagLevel,
+        status: 'queued',
+      })
+      .select()
+      .single();
+
+    if (assessErr || !assessment) {
+      throw new HttpError(500, 'SERVER_ERROR', assessErr?.message ?? 'Failed to queue scheduled scan.');
+    }
+
+    const now = new Date().toISOString();
+    await db
+      .from('activity_events')
+      .update({
+        metadata: {
+          scanSchedule: {
+            ...sched,
+            lastRunAt: now,
+          },
+        },
+      })
+      .eq('id', matched.id);
+
+    void executeAssessmentJob({
+      assessmentId: assessment.id as string,
+      projectId: String(matched.project_id),
+      userId,
+      targetUrl: sched.targetUrl,
+      wcagLevel: sched.wcagLevel,
+      includeKeyboardAudit: true,
+      includeScreenReaderSnapshot: true,
+      viewportPreset: 'both',
+    });
+
+    res.status(201).json({
+      assessmentId: assessment.id,
+      projectId: matched.project_id,
+      status: assessment.status,
+      alertNote: sched.alertEmail
+        ? `Scan queued via manual trigger. Automated email delivery to ${sched.alertEmail} is not active; inspect results directly in Reports & History.`
+        : 'Scan queued via manual trigger.',
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+assessmentsRouter.delete('/schedules/:scheduleId', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const db = getSupabaseServiceClient()!;
+    const { data: events, error } = await db
+      .from('activity_events')
+      .select('id')
+      .eq('user_id', req.userId!)
+      .eq('event_type', 'assessment')
+      .order('created_at', { ascending: false })
+      .limit(100);
+
+    if (error) throw new HttpError(500, 'SERVER_ERROR', error.message);
+
+    // Filter match carefully by querying with metadata first
+    const { data: matching } = await db
+      .from('activity_events')
+      .select('id, metadata')
+      .eq('user_id', req.userId!)
+      .eq('event_type', 'assessment')
+      .in('id', (events ?? []).map((e) => e.id));
+
+    const hit = (matching ?? []).find((row) => {
+      const m = row.metadata as { scanSchedule?: { id?: string } } | null;
+      return m?.scanSchedule?.id === req.params.scheduleId;
+    });
+    if (hit) {
+      await db.from('activity_events').delete().eq('id', hit.id).eq('user_id', req.userId!);
+    }
+    res.json({ deleted: Boolean(hit) });
+  } catch (err) {
+    next(err);
+  }
+});
+
 assessmentsRouter.get('/:id', async (req: AuthenticatedRequest, res, next) => {
   try {
     const db = getSupabaseServiceClient()!;
@@ -224,6 +479,36 @@ assessmentsRouter.get('/:id', async (req: AuthenticatedRequest, res, next) => {
     if (error || !data) {
       throw new HttpError(404, 'NOT_FOUND', 'Assessment not found.');
     }
+
+    const { data: events } = await db
+      .from('activity_events')
+      .select('metadata, created_at')
+      .eq('project_id', data.project_id)
+      .eq('user_id', req.userId!)
+      .eq('event_type', 'assessment')
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    const matchedCoverageEvent = (events ?? []).find((ev) => {
+      const meta = ev.metadata as {
+        assessmentId?: string;
+        scanCoverage?: unknown;
+        keyboardAudit?: unknown;
+        keyboardAuditStatus?: unknown;
+      } | null;
+      return (
+        meta?.assessmentId === data.id &&
+        (meta?.scanCoverage || meta?.keyboardAudit || meta?.keyboardAuditStatus)
+      );
+    });
+    const matchedMeta = matchedCoverageEvent?.metadata as {
+      scanCoverage?: unknown;
+      keyboardAudit?: unknown;
+      keyboardAuditStatus?: string;
+    } | null;
+    const scanCoverage = matchedMeta?.scanCoverage;
+    const keyboardAudit = matchedMeta?.keyboardAudit;
+    const keyboardAuditStatus = matchedMeta?.keyboardAuditStatus;
 
     res.json({
       id: data.id,
@@ -242,6 +527,9 @@ assessmentsRouter.get('/:id', async (req: AuthenticatedRequest, res, next) => {
       errorMessage: data.error_message ?? undefined,
       issueCount: Array.isArray(data.issues) ? data.issues.length : 0,
       insightCount: Array.isArray(data.ai_insights) ? data.ai_insights.length : 0,
+      scanCoverage: scanCoverage ?? undefined,
+      keyboardAudit: keyboardAudit ?? undefined,
+      keyboardAuditStatus: keyboardAuditStatus ?? undefined,
       createdAt: data.created_at,
       completedAt: data.completed_at ?? undefined,
     });
@@ -353,6 +641,7 @@ assessmentsRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
         repositorySlug: body.repositorySlug,
         branch: body.branch,
         wcagLevel: body.wcagLevel,
+        includeKeyboardAudit: body.includeKeyboardAudit,
         includeScreenReaderSnapshot: body.includeScreenReaderSnapshot,
       });
 
@@ -421,8 +710,11 @@ assessmentsRouter.post('/', async (req: AuthenticatedRequest, res, next) => {
       userId,
       targetUrl: ssrf.normalizedUrl,
       wcagLevel: body.wcagLevel,
+      includeKeyboardAudit: body.includeKeyboardAudit,
       includeScreenReaderSnapshot: body.includeScreenReaderSnapshot,
       viewportPreset: body.viewportPreset,
+      crawlConfig: body.crawlConfig,
+      authConfig: body.authConfig,
     });
 
     res.status(201).json({
@@ -559,6 +851,7 @@ assessmentsRouter.post(
           zipFilePath: file.path,
           archiveLabel: file.originalname,
           wcagLevel: meta.wcagLevel,
+          includeKeyboardAudit: meta.includeKeyboardAudit,
           includeScreenReaderSnapshot: meta.includeScreenReaderSnapshot,
         });
       }

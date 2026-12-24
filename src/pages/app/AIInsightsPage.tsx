@@ -98,13 +98,32 @@ export function AIInsightsPage() {
                 <CardTitle className="pt-2">
                   {item.issueTitle ?? `Issue ${item.issueId}`}
                 </CardTitle>
-                {(item.issueSeverity || item.wcagCriterion || item.selector) && (
+                {(item.issueSeverity ||
+                  item.wcagCriterion ||
+                  item.selector ||
+                  (item.mergedOccurrenceCount ?? 1) > 1) && (
                   <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-400">
                     {item.issueSeverity && <Badge tone="rose">{item.issueSeverity}</Badge>}
                     {item.wcagCriterion && (
                       <Badge tone="indigo">WCAG {item.wcagCriterion}</Badge>
                     )}
+                    {(item.mergedOccurrenceCount ?? 1) > 1 && (
+                      <Badge tone="amber">
+                        Merged {item.mergedOccurrenceCount} occurrences
+                      </Badge>
+                    )}
                     {item.selector && <code className="truncate font-mono">{item.selector}</code>}
+                  </div>
+                )}
+                {item.affectedSelectors && item.affectedSelectors.length > 1 && (
+                  <div className="pt-1 text-[11px] text-slate-400">
+                    <span className="font-medium text-slate-300">Affected elements: </span>
+                    <span className="font-mono">
+                      {item.affectedSelectors.slice(0, 4).join(', ')}
+                      {item.affectedSelectors.length > 4
+                        ? ` +${item.affectedSelectors.length - 4} more`
+                        : ''}
+                    </span>
                   </div>
                 )}
                 <CardDescription className="pt-1">{item.barrierExplanation}</CardDescription>

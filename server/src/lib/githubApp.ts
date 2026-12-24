@@ -612,7 +612,7 @@ function resErrorCode(status: number): string {
   return 'SERVER_ERROR';
 }
 
-export async function createRepairBranchAndPullRequest(params: {
+export async function pushRepairBranchCommit(params: {
   token: string;
   owner: string;
   repo: string;
@@ -621,9 +621,7 @@ export async function createRepairBranchAndPullRequest(params: {
   filePath: string;
   updatedContent: string;
   commitMessage: string;
-  prTitle: string;
-  prBody: string;
-}): Promise<{ branchName: string; prNumber: number; prUrl: string }> {
+}): Promise<{ branchName: string; commitSha?: string }> {
   const { token, owner, repo, baseBranch, repairBranch, filePath } = params;
 
   if (repairBranch === baseBranch) {
@@ -700,6 +698,37 @@ export async function createRepairBranchAndPullRequest(params: {
       `Failed to commit repair change to "${repairBranch}" (HTTP ${updateRes.status}).`,
     );
   }
+
+  return {
+    branchName: repairBranch,
+    commitSha: updateRes.data?.commit?.sha,
+  };
+}
+
+export async function createRepairBranchAndPullRequest(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  baseBranch: string;
+  repairBranch: string;
+  filePath: string;
+  updatedContent: string;
+  commitMessage: string;
+  prTitle: string;
+  prBody: string;
+}): Promise<{ branchName: string; prNumber: number; prUrl: string }> {
+  const { token, owner, repo, baseBranch, repairBranch } = params;
+
+  await pushRepairBranchCommit({
+    token,
+    owner,
+    repo,
+    baseBranch,
+    repairBranch,
+    filePath: params.filePath,
+    updatedContent: params.updatedContent,
+    commitMessage: params.commitMessage,
+  });
 
   // 4. Open Pull Request against baseBranch
   const prRes = await githubFetchJson<{ number: number; html_url: string }>(

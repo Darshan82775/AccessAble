@@ -107,3 +107,29 @@ export async function apiRequest<T>(
     };
   }
 }
+
+export async function fetchProtectedAssetBlobUrl(path: string): Promise<string | null> {
+  if (!isBackendConfigured()) return null;
+  const baseUrl = envConfig.apiBaseUrl.replace(/\/+$/, '');
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const url = `${baseUrl}${normalizedPath}`;
+
+  const headers = new Headers();
+  const supabase = getSupabaseClient();
+  if (supabase) {
+    const { data } = await supabase.auth.getSession();
+    const token = data.session?.access_token;
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+  }
+
+  try {
+    const response = await fetch(url, { headers });
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    return URL.createObjectURL(blob);
+  } catch {
+    return null;
+  }
+}

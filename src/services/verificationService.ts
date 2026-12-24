@@ -5,6 +5,7 @@ import type { ApiResponse } from '@/types/api';
 import type {
   AssessmentComparison,
   GitHubConnectionState,
+  ResearchEvaluationMetrics,
   VerificationRun,
 } from '@/types/accessibility';
 
@@ -99,6 +100,10 @@ export const reportsService = {
     URL.revokeObjectURL(objectUrl);
 
     return { ok: true, data: { filename } };
+  },
+
+  getResearchEvaluation(): Promise<ApiResponse<ResearchEvaluationMetrics>> {
+    return apiRequest<ResearchEvaluationMetrics>('/api/v1/reports/evaluation');
   },
 };
 

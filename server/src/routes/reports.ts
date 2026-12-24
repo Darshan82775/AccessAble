@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import { isShuttingDown } from '../lib/heavyJobController.ts';
+import { computeResearchEvaluationMetrics } from '../lib/researchEvaluation.ts';
+import { resolveScreenshotDataUrlForReport } from '../lib/screenshotStorage.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { HttpError } from '../middleware/errorHandler.ts';
@@ -18,6 +20,16 @@ import {
 
 export const reportsRouter = Router();
 reportsRouter.use(requireAuth);
+
+reportsRouter.get('/evaluation', async (req: AuthenticatedRequest, res, next) => {
+  try {
+    const db = getSupabaseServiceClient()!;
+    const metrics = await computeResearchEvaluationMetrics(db, req.userId!);
+    res.json(metrics);
+  } catch (err) {
+    next(err);
+  }
+});
 
 function escapeCsvCell(value: unknown): string {
   const str = value === null || value === undefined ? '' : String(value);
@@ -186,6 +198,28 @@ reportsRouter.get('/:assessmentId/export', async (req: AuthenticatedRequest, res
       source_type: assessmentRow.source_type as string,
     };
 
+    const { data: coverageEvents } = await db
+      .from('activity_events')
+      .select('metadata, created_at')
+      .eq('project_id', assessmentRow.project_id as string)
+      .eq('user_id', req.userId!)
+      .eq('event_type', 'assessment')
+      .order('created_at', { ascending: false })
+      .limit(20);
+
+    const matchedCoverageEvent = (coverageEvents ?? []).find((ev) => {
+      const meta = ev.metadata as { assessmentId?: string; scanCoverage?: unknown; keyboardAudit?: unknown } | null;
+      return meta?.assessmentId === assessmentId && (meta?.scanCoverage || meta?.keyboardAudit);
+    });
+    const matchedMeta = matchedCoverageEvent?.metadata as {
+      scanCoverage?: unknown;
+      keyboardAudit?: unknown;
+    } | null;
+    const scanCoverage =
+      (matchedMeta?.scanCoverage as AuditReportPayload['scanCoverage']) ?? null;
+    const keyboardAudit =
+      (matchedMeta?.keyboardAudit as AuditReportPayload['keyboardAudit']) ?? null;
+
     const reportPayload: AuditReportPayload = {
       exportedAt,
       project: projectObj,
@@ -196,6 +230,8 @@ reportsRouter.get('/:assessmentId/export', async (req: AuthenticatedRequest, res
       screenReaderSnapshot: (screenReaderRes.data as PdfScreenReaderData | null) ?? null,
       repairProposals: (proposalsRes.data ?? []) as PdfRepairProposalData[],
       verificationRuns: (verificationRes.data ?? []) as PdfVerificationRunData[],
+      scanCoverage,
+      keyboardAudit,
     };
 
     if (format === 'pdf') {
@@ -206,7 +242,57 @@ reportsRouter.get('/:assessmentId/export', async (req: AuthenticatedRequest, res
           'Server is shutting down and cannot render PDF reports.',
         );
       }
-      const pdfBuffer = await generateAuditReportPdf(reportPayload);
+      const pdfIssues: PdfIssueData[] = await Promise.all(
+        issues.map(async (issue) => {
+          const dataUrl = await resolveScreenshotDataUrlForReport({
+            db,
+            userId: req.userId!,
+            evidence: issue.evidence as Record<string, unknown> | null,
+          });
+          if (!dataUrl) return issue;
+          return {
+            ...issue,
+            evidence: {
+              ...(issue.evidence ?? {}),
+              screenshotDataUrl: dataUrl,
+            },
+          };
+        }),
+      );
+      const pdfVerificationRuns: PdfVerificationRunData[] = await Promise.all(
+        reportPayload.verificationRuns.map(async (run) => {
+          if (!Array.isArray(run.checks) || run.checks.length === 0) return run;
+          const hydratedChecks = await Promise.all(
+            run.checks.map(async (chk) => {
+              const beforeUrl = chk.beforeScreenshot?.storagePath
+                ? await resolveScreenshotDataUrlForReport({
+                    db,
+                    userId: req.userId!,
+                    evidence: { screenshot: chk.beforeScreenshot },
+                  })
+                : null;
+              const afterUrl = chk.afterScreenshot?.storagePath
+                ? await resolveScreenshotDataUrlForReport({
+                    db,
+                    userId: req.userId!,
+                    evidence: { screenshot: chk.afterScreenshot },
+                  })
+                : null;
+              return {
+                ...chk,
+                beforeScreenshotDataUrl: beforeUrl,
+                afterScreenshotDataUrl: afterUrl,
+              };
+            }),
+          );
+          return { ...run, checks: hydratedChecks };
+        }),
+      );
+      const pdfBuffer = await generateAuditReportPdf({
+        ...reportPayload,
+        issues: pdfIssues,
+        verificationRuns: pdfVerificationRuns,
+      });
       res.setHeader('Content-Type', 'application/pdf');
       res.setHeader('Content-Length', String(pdfBuffer.length));
       res.setHeader(

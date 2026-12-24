@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Check,
   Columns2,
+  Copy,
   ExternalLink,
   FileCheck2,
   GitBranch,
@@ -45,11 +46,18 @@ import { isArrayEmpty, useBackendResource } from '@/hooks/useBackendResource';
 import { useDocumentTitle } from '@/hooks/useDocumentTitle';
 import { useToast } from '@/hooks/useToast';
 import { formatRelativeTimestamp } from '@/lib/utils';
+import { assessmentsService } from '@/services/assessmentsService';
 import { issuesService } from '@/services/issuesService';
 import { repairsService } from '@/services/repairsService';
 import { verificationService } from '@/services/verificationService';
 import { useAppState } from '@/state/AppStateContext';
-import type { AccessibilityIssue, RepairLifecycleStatus, RepairProposal } from '@/types/accessibility';
+import type {
+  AccessibilityIssue,
+  AssessmentRecord,
+  RepairLifecycleStatus,
+  RepairProposal,
+  VerificationRun,
+} from '@/types/accessibility';
 
 const LIFECYCLE_STEPS: Array<{ status: RepairLifecycleStatus; label: string }> = [
   { status: 'PENDING', label: 'PENDING' },
@@ -95,6 +103,28 @@ export function RepairWorkspacePage() {
   }, [activeAssessmentId]);
   const assessmentIssues = useBackendResource<AccessibilityIssue[]>(issuesFetcher, isArrayEmpty);
 
+  const assessmentDetailFetcher = useCallback(async () => {
+    if (!activeAssessmentId) {
+      return { ok: true as const, data: null as AssessmentRecord | null };
+    }
+    return assessmentsService.getById(activeAssessmentId);
+  }, [activeAssessmentId]);
+  const activeAssessmentDetail = useBackendResource<AssessmentRecord | null>(
+    assessmentDetailFetcher,
+    (d) => !d,
+  );
+
+  const verificationsFetcher = useCallback(async () => {
+    if (!activeAssessmentId) {
+      return { ok: true as const, data: [] as VerificationRun[] };
+    }
+    return verificationService.listRuns(activeAssessmentId);
+  }, [activeAssessmentId]);
+  const verificationRuns = useBackendResource<VerificationRun[]>(
+    verificationsFetcher,
+    isArrayEmpty,
+  );
+
   const selectedProposal = useMemo(() => {
     const items = proposals.data ?? [];
     if (items.length === 0) return null;
@@ -104,6 +134,25 @@ export function RepairWorkspacePage() {
   const handleRequestRepair = async (issueId: string) => {
     setRequestingIssueId(issueId);
     try {
+      if (activeAssessmentDetail.data?.sourceType === 'url') {
+        const res = await repairsService.suggestFix({ issueId });
+        if (!res.ok) {
+          pushToast({
+            title: 'Suggested fix unavailable',
+            description: res.error?.message,
+            variant: 'warning',
+          });
+          return;
+        }
+        pushToast({
+          title: 'Advisory suggested fix ready',
+          description: 'Copyable snippet saved for manual application (URL-only mode).',
+          variant: 'success',
+        });
+        await assessmentIssues.reload();
+        return;
+      }
+
       const res = await repairsService.requestProposal({ issueId });
       if (!res.ok) {
         pushToast({
@@ -464,7 +513,44 @@ export function RepairWorkspacePage() {
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
                   Approve Repair
                 </Button>
-                {selectedProposal.lifecycleStatus === 'APPROVED' && (
+                {selectedProposal.assessmentSourceType === 'github' &&
+                  ['VERIFICATION_PASSED', 'APPLIED'].includes(
+                    selectedProposal.lifecycleStatus,
+                  ) && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      loading={mutating}
+                      onClick={async () => {
+                        setMutating(true);
+                        try {
+                          const res = await repairsService.applyToBranch(selectedProposal.id);
+                          if (!res.ok || !res.data) {
+                            pushToast({
+                              title: 'Branch apply failed',
+                              description: res.error?.message,
+                              variant: 'error',
+                            });
+                            return;
+                          }
+                          pushToast({
+                            title: 'Verified repair applied to branch',
+                            description: `Committed patch safely to working branch "${res.data.branchName}".`,
+                            variant: 'success',
+                          });
+                          await proposals.reload();
+                        } finally {
+                          setMutating(false);
+                        }
+                      }}
+                    >
+                      <GitCommitHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                      {selectedProposal.branchName ? 'Update Working Branch' : 'Apply to Branch'}
+                    </Button>
+                  )}
+                {['APPROVED', 'APPLIED', 'VERIFICATION_FAILED'].includes(
+                  selectedProposal.lifecycleStatus,
+                ) && (
                   <Button
                     size="sm"
                     loading={mutating}
@@ -488,7 +574,7 @@ export function RepairWorkspacePage() {
                           description: `Outcome: ${res.data?.outcome ?? 'recorded'}`,
                           variant: res.data?.outcome === 'fixed_and_verified' ? 'success' : 'warning',
                         });
-                        navigate('/app/verification');
+                        await Promise.all([proposals.reload(), verificationRuns.reload()]);
                       } finally {
                         setMutating(false);
                       }
@@ -543,6 +629,75 @@ export function RepairWorkspacePage() {
             </CardContent>
           </Card>
 
+          {/* Verification Evidence & Before/After Delta */}
+          {(() => {
+            const matchedRun = (verificationRuns.data ?? []).find(
+              (r) => r.repairProposalId === selectedProposal.id,
+            );
+            if (!matchedRun) return null;
+            return (
+              <Card>
+                <CardHeader>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <CardTitle className="flex items-center gap-2 text-sm">
+                      <FileCheck2 className="h-4 w-4 text-emerald-400" aria-hidden="true" />
+                      Before-and-After Verification Evidence
+                    </CardTitle>
+                    <Badge
+                      tone={
+                        matchedRun.outcome === 'fixed_and_verified'
+                          ? 'emerald'
+                          : matchedRun.outcome === 'partially_fixed'
+                            ? 'amber'
+                            : 'rose'
+                      }
+                    >
+                      {matchedRun.outcome.replace(/_/g, ' ')}
+                    </Badge>
+                  </div>
+                </CardHeader>
+                <CardContent className="space-y-2 text-xs">
+                  {matchedRun.checks.map((chk) => (
+                    <div
+                      key={chk.id}
+                      className="rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-semibold text-slate-100">{chk.name}</span>
+                        <Badge
+                          tone={
+                            chk.status === 'passed'
+                              ? 'emerald'
+                              : chk.status === 'failed'
+                                ? 'rose'
+                                : 'neutral'
+                          }
+                        >
+                          {chk.status}
+                        </Badge>
+                      </div>
+                      {chk.beforeSummary && (
+                        <p className="mt-1 text-slate-400">
+                          <span className="font-medium text-rose-300">Before:</span>{' '}
+                          {chk.beforeSummary}
+                        </p>
+                      )}
+                      {chk.afterSummary && (
+                        <p className="mt-0.5 text-slate-300">
+                          <span className="font-medium text-emerald-300">After:</span>{' '}
+                          {chk.afterSummary}
+                        </p>
+                      )}
+                      {chk.evidenceSummary && (
+                        <p className="mt-0.5 text-slate-400">{chk.evidenceSummary}</p>
+                      )}
+                    </div>
+                  ))}
+                </CardContent>
+              </Card>
+            );
+          })()}
+
           {/* Preserved Proposal History */}
           <Card>
             <CardHeader>
@@ -586,38 +741,77 @@ export function RepairWorkspacePage() {
           {activeAssessmentId && (assessmentIssues.data?.length ?? 0) > 0 && (
             <Card>
               <CardHeader>
-                <CardTitle>Generate Repair Proposal from Detected Issues</CardTitle>
+                <CardTitle>
+                  {activeAssessmentDetail.data?.sourceType === 'url'
+                    ? 'Suggested Fixes for Live URL Findings (Advisory Only)'
+                    : 'Generate Repair Proposal from Detected Issues'}
+                </CardTitle>
                 <CardDescription>
-                  Select an accessibility finding from the active assessment to synthesize a patch diff for review.
+                  {activeAssessmentDetail.data?.sourceType === 'url'
+                    ? 'URL-only assessments cannot apply repository patches directly. Generate copyable HTML/JSX code suggestions and manual application steps below.'
+                    : 'Select an accessibility finding from the active assessment to synthesize a patch diff for review.'}
                 </CardDescription>
               </CardHeader>
               <CardContent>
                 <ul className="divide-y divide-slate-800/80 text-xs">
                   {(assessmentIssues.data ?? []).map((issue) => (
-                    <li
-                      key={issue.id}
-                      className="flex flex-col justify-between gap-3 py-3 sm:flex-row sm:items-center"
-                    >
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Badge tone={issue.severity === 'critical' ? 'rose' : 'amber'}>
-                            {issue.severity}
-                          </Badge>
-                          <Badge tone="indigo">WCAG {issue.wcagCriterion}</Badge>
-                          <span className="font-semibold text-slate-100">{issue.title}</span>
+                    <li key={issue.id} className="space-y-3 py-3">
+                      <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge tone={issue.severity === 'critical' ? 'rose' : 'amber'}>
+                              {issue.severity}
+                            </Badge>
+                            <Badge tone="indigo">WCAG {issue.wcagCriterion}</Badge>
+                            <span className="font-semibold text-slate-100">{issue.title}</span>
+                          </div>
+                          <p className="truncate font-mono text-[11px] text-slate-400">
+                            {issue.selector}
+                          </p>
                         </div>
-                        <p className="truncate font-mono text-[11px] text-slate-400">
-                          {issue.selector}
-                        </p>
+                        <Button
+                          size="sm"
+                          loading={requestingIssueId === issue.id}
+                          onClick={() => void handleRequestRepair(issue.id)}
+                        >
+                          <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
+                          {activeAssessmentDetail.data?.sourceType === 'url'
+                            ? issue.evidence?.suggestedFix
+                              ? 'Regenerate Suggested Fix'
+                              : 'Generate Suggested Fix'
+                            : 'Request Repair'}
+                        </Button>
                       </div>
-                      <Button
-                        size="sm"
-                        loading={requestingIssueId === issue.id}
-                        onClick={() => void handleRequestRepair(issue.id)}
-                      >
-                        <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
-                        Request Repair
-                      </Button>
+
+                      {issue.evidence?.suggestedFix && (
+                        <div className="space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <Badge tone="amber">Advisory Suggested Fix (Not Verified)</Badge>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                void navigator.clipboard.writeText(
+                                  issue.evidence?.suggestedFix?.suggestedCode ?? '',
+                                );
+                                pushToast({ title: 'Suggested code copied', variant: 'info' });
+                              }}
+                            >
+                              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                              Copy Code
+                            </Button>
+                          </div>
+                          <p className="text-slate-200">{issue.evidence.suggestedFix.summary}</p>
+                          <pre className="overflow-x-auto rounded bg-[#0B1020] p-2.5 font-mono text-[11px] text-emerald-200">
+                            {issue.evidence.suggestedFix.suggestedCode}
+                          </pre>
+                          <ol className="list-decimal space-y-0.5 pl-4 text-[11px] text-slate-300">
+                            {issue.evidence.suggestedFix.manualSteps.map((st, idx) => (
+                              <li key={idx}>{st}</li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
                     </li>
                   ))}
                 </ul>

@@ -15,6 +15,7 @@ export async function executeGitHubAssessmentJob(params: {
   repositorySlug: string;
   branch: string;
   wcagLevel: WcagTarget;
+  includeKeyboardAudit?: boolean;
   includeScreenReaderSnapshot?: boolean;
 }): Promise<void> {
   const db = getSupabaseServiceClient();
@@ -83,7 +84,10 @@ export async function executeGitHubAssessmentJob(params: {
           userId: params.userId,
           zipBuffer: archiveInput,
           archiveLabel: `${params.repositorySlug}@${params.branch}`,
+          repositorySlug: params.repositorySlug,
+          branch: params.branch,
           wcagLevel: params.wcagLevel,
+          includeKeyboardAudit: params.includeKeyboardAudit ?? true,
           includeScreenReaderSnapshot: params.includeScreenReaderSnapshot ?? true,
         });
 

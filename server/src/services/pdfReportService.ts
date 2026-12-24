@@ -7,6 +7,8 @@ import {
   closeBrowserSafely,
   launchAuditBrowser,
 } from '../workers/accessibilityScanner.ts';
+import type { KeyboardInteractionRecord } from '../workers/accessibilityScanner.ts';
+import type { ScanCoverageTelemetry } from '../workers/sourceAccessibilityAnalyzer.ts';
 
 export interface PdfProjectData {
   id: string;
@@ -23,6 +25,8 @@ export interface PdfAssessmentData {
   project_id: string;
   source_type: string;
   target_label: string;
+  repository_slug?: string | null;
+  branch?: string | null;
   wcag_level: string;
   status: string;
   framework_detected?: string | null;
@@ -144,6 +148,11 @@ export interface PdfVerificationRunData {
     failureDetails?: string;
     beforeSummary?: string;
     afterSummary?: string;
+    beforeScreenshotDataUrl?: string | null;
+    afterScreenshotDataUrl?: string | null;
+    beforeScreenshot?: { storagePath?: string };
+    afterScreenshot?: { storagePath?: string };
+    screenshotUnavailableReason?: string;
   }> | null;
   failure_details?: string | null;
   started_at: string;
@@ -160,6 +169,8 @@ export interface AuditReportPayload {
   screenReaderSnapshot: PdfScreenReaderData | null;
   repairProposals: PdfRepairProposalData[];
   verificationRuns: PdfVerificationRunData[];
+  scanCoverage?: ScanCoverageTelemetry | null;
+  keyboardAudit?: KeyboardInteractionRecord | null;
 }
 
 export function escapeHtml(input: unknown): string {
@@ -254,6 +265,64 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
   };
 
   const hasVerifiedFix = verificationRuns.some((r) => r.outcome === 'fixed_and_verified');
+  const cov = payload.scanCoverage ?? null;
+
+  const wcagBreakdown = new Map<string, number>();
+  for (const issue of issues) {
+    const key = `WCAG ${issue.wcag_criterion} (${issue.wcag_level})`;
+    wcagBreakdown.set(key, (wcagBreakdown.get(key) ?? 0) + 1);
+  }
+
+  const coverageHtml = !cov
+    ? ''
+    : `<div class="finding-card" style="margin-top:14px;">
+         <div class="finding-header">
+           <div>
+             <strong class="finding-title">Scan Coverage &amp; Telemetry</strong>
+             <div class="muted small">${
+               cov.repositorySlug
+                 ? `Repository: <code>${escapeHtml(cov.repositorySlug)}</code> · Branch: <code>${escapeHtml(cov.branch ?? 'default')}</code>`
+                 : cov.archiveLabel
+                   ? `Target: <code>${escapeHtml(cov.archiveLabel)}</code>`
+                   : 'Coverage metrics recorded by worker'
+             }</div>
+           </div>
+           <div class="badge-row">
+             ${badgeHtml(cov.completionStatus.replace(/_/g, ' '), { bg: '#EEF2FF', fg: '#3730A3', border: '#C7D2FE' })}
+           </div>
+         </div>
+         <div class="finding-body">
+           <table class="meta-table">
+             <tbody>
+               <tr><th>Files Discovered / Scanned / Skipped</th><td>${cov.filesDiscovered} discovered · ${cov.filesScanned} UI source files scanned · ${cov.filesSkippedCount} skipped</td></tr>
+               <tr><th>Pages Discovered / Scanned</th><td>${cov.pagesDiscovered} discovered · ${cov.pagesScanned} scanned in Playwright</td></tr>
+               <tr><th>Elements Inspected &amp; Rules Executed</th><td>${cov.elementsInspected} element(s) inspected · ${cov.rulesExecuted.length} accessibility rule(s) evaluated (${escapeHtml(cov.rulesExecuted.slice(0, 14).join(', '))}${cov.rulesExecuted.length > 14 ? ` +${cov.rulesExecuted.length - 14} more` : ''})</td></tr>
+               ${cov.filesSkipped.length > 0 ? `<tr><th>Sample Skipped Files &amp; Reasons</th><td>${escapeHtml(cov.filesSkipped.slice(0, 6).map((s) => `${s.path} (${s.reason})`).join('; '))}</td></tr>` : ''}
+               ${cov.limitations.length > 0 ? `<tr><th>Scope Limitations</th><td>${escapeHtml(cov.limitations.join(' '))}</td></tr>` : ''}
+             </tbody>
+           </table>
+           ${
+             cov.modeCapabilities && cov.modeCapabilities.length > 0
+               ? `<table style="margin-top:8px;"><thead><tr><th>Mode Capability</th><th>Status</th><th>Boundary Notes</th></tr></thead><tbody>${cov.modeCapabilities
+                   .map(
+                     (cap) =>
+                       `<tr><td><strong>${escapeHtml(cap.capability)}</strong></td><td>${escapeHtml(cap.status.replace(/_/g, ' '))}</td><td>${escapeHtml(cap.detail)}</td></tr>`,
+                   )
+                   .join('')}</tbody></table>`
+               : ''
+           }
+           ${
+             wcagBreakdown.size > 0
+               ? `<p class="small" style="margin-top:8px;"><strong>Issues Grouped by WCAG Criterion:</strong> ${escapeHtml(Array.from(wcagBreakdown.entries()).map(([k, v]) => `${k}: ${v}`).join(' · '))}</p>`
+               : ''
+           }
+           ${
+             issues.length === 0
+               ? `<div class="callout callout-info" style="margin-top:8px;"><strong>Zero-Issue Coverage Explanation:</strong> ${cov.filesScanned} source file(s), ${cov.pagesScanned} page(s), and ${cov.elementsInspected} element(s) were inspected using ${cov.rulesExecuted.length} rule(s) with 0 automated findings triggered. Manual testing with keyboard navigation and screen readers remains necessary.</div>`
+               : ''
+           }
+         </div>
+       </div>`;
 
   const coverMethodology =
     assessment.source_type === 'url'
@@ -308,6 +377,13 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
                   ${
                     issue.dom_snippet
                       ? `<div class="code-label">Captured DOM Evidence</div><pre>${escapeHtml(issue.dom_snippet.slice(0, 800))}</pre>`
+                      : ''
+                  }
+                  ${
+                    issue.evidence &&
+                    typeof issue.evidence.screenshotDataUrl === 'string' &&
+                    issue.evidence.screenshotDataUrl.startsWith('data:image/jpeg;base64,')
+                      ? `<div class="code-label">Highlighted Violation Screenshot Evidence</div><div style="margin-top:4px;"><img src="${issue.evidence.screenshotDataUrl}" alt="Highlighted accessibility issue screenshot for ${escapeHtml(issue.selector)}" style="max-width:100%;max-height:220px;border:1px solid #FCA5A5;border-radius:6px;" /></div>`
                       : ''
                   }
                   <p><strong>Suggested Remediation${linkedAi ? ' (AI-Assisted Suggestion)' : ''}:</strong> ${escapeHtml(remediationText)}</p>
@@ -438,6 +514,15 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
                  </tbody></table>`
               : ''
           }
+          ${
+            payload.keyboardAudit
+              ? `<h3>Real Keyboard Interaction Recording (Live Tab Traversal)</h3>
+                 <p class="small">Tab stops visited: <strong>${payload.keyboardAudit.tabSequence.length}</strong> · Shift+Tab verified: <strong>${payload.keyboardAudit.shiftTabVerified ? 'Yes' : 'No'}</strong> · Keyboard traps detected: <strong>${payload.keyboardAudit.keyboardTrapsDetected}</strong> · Missing visible focus indicators: <strong>${payload.keyboardAudit.missingFocusIndicatorCount}</strong></p>
+                 <table><thead><tr><th>Step</th><th>Element</th><th>Name</th><th>Focus Visible</th><th>Box Visible</th><th>Trapped</th></tr></thead><tbody>
+                 ${payload.keyboardAudit.tabSequence.slice(0, 15).map((s) => `<tr><td>${s.step}</td><td><code>${escapeHtml(s.selector)}</code></td><td>${escapeHtml(s.name || '(unlabelled)')}</td><td>${s.focusVisible ? 'Yes' : 'No'}</td><td>${s.visibleBox ? 'Yes' : 'Hidden'}</td><td>${s.trapped ? 'TRAP' : 'No'}</td></tr>`).join('')}
+                 </tbody></table>`
+              : ''
+          }
           <div class="callout callout-warn">
             <strong>Manual Assistive-Technology Validation Status:</strong> Not manually verified. Chromium/Playwright accessibility snapshots inspect computed browser semantics only and are <strong>not</strong> recordings or guarantees of actual NVDA, JAWS, or VoiceOver announcements.
           </div>`;
@@ -516,10 +601,28 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
                                      : c.status === 'failed'
                                        ? { bg: '#FEF2F2', fg: '#991B1B', border: '#FCA5A5' }
                                        : { bg: '#F8FAFC', fg: '#475569', border: '#CBD5E1' };
-                                 const details = [c.evidenceSummary, c.beforeSummary && `Before: ${c.beforeSummary}`, c.afterSummary && `After: ${c.afterSummary}`, c.failureDetails && `Failure: ${c.failureDetails}`]
+                                 const details = [
+                                   c.evidenceSummary,
+                                   c.beforeSummary && `Before: ${c.beforeSummary}`,
+                                   c.afterSummary && `After: ${c.afterSummary}`,
+                                   c.screenshotUnavailableReason,
+                                   c.failureDetails && `Failure: ${c.failureDetails}`,
+                                 ]
                                    .filter(Boolean)
                                    .join(' · ');
-                                 return `<tr><td><strong>${escapeHtml(c.name)}</strong><br><span class="muted small">${escapeHtml(c.suite)}</span></td><td>${badgeHtml(c.status, tone)}</td><td>${escapeHtml(details || 'Not run')}</td></tr>`;
+                                 const comparisonImgs =
+                                   c.beforeScreenshotDataUrl || c.afterScreenshotDataUrl
+                                     ? `<div style="display:flex;gap:8px;margin-top:6px;">${
+                                         c.beforeScreenshotDataUrl
+                                           ? `<div><div class="muted small">Pre-Repair Baseline</div><img src="${c.beforeScreenshotDataUrl}" alt="Pre-repair baseline" style="max-width:220px;max-height:130px;border:1px solid #CBD5E1;border-radius:4px;" /></div>`
+                                           : ''
+                                       }${
+                                         c.afterScreenshotDataUrl
+                                           ? `<div><div class="muted small">Post-Repair Verification</div><img src="${c.afterScreenshotDataUrl}" alt="Post-repair verification" style="max-width:220px;max-height:130px;border:1px solid #A7F3D0;border-radius:4px;" /></div>`
+                                           : ''
+                                       }</div>`
+                                     : '';
+                                 return `<tr><td><strong>${escapeHtml(c.name)}</strong><br><span class="muted small">${escapeHtml(c.suite)}</span></td><td>${badgeHtml(c.status, tone)}</td><td>${escapeHtml(details || 'Not run')}${comparisonImgs}</td></tr>`;
                                })
                                .join('')}
                            </tbody>
@@ -741,6 +844,7 @@ export function buildAuditReportHtml(payload: AuditReportPayload): string {
     <div class="stat-box"><div class="stat-num" style="color:#1E40AF;">${severityCounts.moderate}</div><div class="stat-lbl">Moderate</div></div>
     <div class="stat-box"><div class="stat-num" style="color:#475569;">${severityCounts.minor}</div><div class="stat-lbl">Minor</div></div>
   </div>
+  ${coverageHtml}
 
   <h3>Most Important Accessibility Barriers</h3>
   ${

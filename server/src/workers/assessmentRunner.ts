@@ -2,8 +2,21 @@ import { isGeminiConfigured } from '../config/env.ts';
 import { formatMemoryForLog, withHeavyJobLock } from '../lib/heavyJobController.ts';
 import { persistInteractionContractRuns } from '../lib/persistContracts.ts';
 import { persistAssessmentAIInsights } from '../lib/persistInsights.ts';
+import {
+  uploadAssessmentStageScreenshot,
+  uploadIssueScreenshotsToStorage,
+} from '../lib/screenshotStorage.ts';
 import { getSupabaseServiceClient } from '../lib/supabase.ts';
-import { runAccessibilityScan, type WcagTarget } from './accessibilityScanner.ts';
+import {
+  runAccessibilityScan,
+  type KeyboardInteractionRecord,
+  type ScanAuthConfig,
+  type ScanExecutionResult,
+  type WcagTarget,
+} from './accessibilityScanner.ts';
+import { computeKeyboardAuditStatus } from './archiveAssessmentRunner.ts';
+import { executeMultiPageCrawl, type MultiPageCrawlConfig } from './multiPageCrawler.ts';
+import { buildModeCapabilities } from './sourceAccessibilityAnalyzer.ts';
 
 export async function executeAssessmentJob(params: {
   assessmentId: string;
@@ -11,8 +24,11 @@ export async function executeAssessmentJob(params: {
   userId: string;
   targetUrl: string;
   wcagLevel: WcagTarget;
+  includeKeyboardAudit?: boolean;
   includeScreenReaderSnapshot: boolean;
   viewportPreset: 'desktop' | 'mobile' | 'both';
+  crawlConfig?: MultiPageCrawlConfig;
+  authConfig?: ScanAuthConfig;
 }): Promise<void> {
   const db = getSupabaseServiceClient();
   if (!db) return;
@@ -44,13 +60,80 @@ export async function executeAssessmentJob(params: {
             ? { width: 390, height: 844 }
             : { width: 1440, height: 900 };
 
-        const scanResult = await runAccessibilityScan({
-          targetUrl: params.targetUrl,
-          wcagLevel: params.wcagLevel,
-          includeScreenReaderSnapshot: params.includeScreenReaderSnapshot,
-          viewport,
-          assessmentId: params.assessmentId,
-        });
+        const maxPages = params.crawlConfig?.maxPages ?? 1;
+        let scanResult: ScanExecutionResult;
+        let issuesToPersist: ScanExecutionResult['issues'];
+        let keyboardAudit: KeyboardInteractionRecord | undefined;
+        let scanCoveragePayload: Record<string, unknown>;
+
+        if (maxPages > 1) {
+          const crawl = await executeMultiPageCrawl({
+            entryUrl: params.targetUrl,
+            wcagLevel: params.wcagLevel,
+            includeScreenReaderSnapshot: params.includeScreenReaderSnapshot,
+            includeKeyboardAudit: params.includeKeyboardAudit ?? true,
+            viewport,
+            crawlConfig: params.crawlConfig,
+            authConfig: params.authConfig,
+            assessmentId: params.assessmentId,
+          });
+          scanResult = crawl.primaryResult;
+          issuesToPersist = crawl.combinedIssues;
+          keyboardAudit = crawl.keyboardAudit;
+          scanCoveragePayload = crawl.scanCoverage as unknown as Record<string, unknown>;
+        } else {
+          scanResult = await runAccessibilityScan({
+            targetUrl: params.targetUrl,
+            wcagLevel: params.wcagLevel,
+            includeScreenReaderSnapshot: params.includeScreenReaderSnapshot,
+            includeKeyboardAudit: params.includeKeyboardAudit ?? true,
+            captureScreenshots: true,
+            viewport,
+            authConfig: params.authConfig,
+            enforcePublicSsrf: true,
+            assessmentId: params.assessmentId,
+          });
+          issuesToPersist = scanResult.issues;
+          keyboardAudit = scanResult.keyboardAudit;
+          const singleKeyboardStatus = computeKeyboardAuditStatus({
+            requested: params.includeKeyboardAudit !== false,
+            isGenuinelyRendered: true,
+            keyboardAudit,
+          });
+          scanCoveragePayload = {
+            archiveLabel: scanResult.pageUrl,
+            filesDiscovered: 0,
+            filesScanned: 0,
+            filesSkippedCount: 0,
+            filesSkipped: [],
+            scannedFiles: [scanResult.pageUrl],
+            pagesDiscovered: 1 + (scanResult.discoveredLinks?.length ?? 0),
+            pagesScanned: 1,
+            rulesExecuted: scanResult.rulesExecuted ?? [],
+            elementsInspected: scanResult.elementsInspected ?? 0,
+            completionStatus: issuesToPersist.length === 0 ? 'no_issues_found' : 'complete',
+            limitations: [
+              'Single-page initial load scan; increase Max Pages in Multi-Page Crawl to scan linked routes.',
+            ],
+            modeCapabilities: buildModeCapabilities({
+              mode: 'url',
+              isRendered: true,
+              pagesScanned: 1,
+              maxPagesConfigured: 1,
+              keyboardStatus: singleKeyboardStatus,
+              screenReaderIncluded: params.includeScreenReaderSnapshot,
+              screenshotsCaptured: issuesToPersist.some((i) => Boolean(i._pendingScreenshotBuffer)),
+            }),
+            pageResults: [
+              {
+                url: scanResult.pageUrl,
+                pageTitle: scanResult.pageTitle,
+                issuesCount: issuesToPersist.length,
+                elementsInspected: scanResult.elementsInspected,
+              },
+            ],
+          };
+        }
 
         let insertedIssues: Array<{
           id: string;
@@ -63,11 +146,39 @@ export async function executeAssessmentJob(params: {
           page_url: string | null;
         }> = [];
 
-        if (scanResult.issues.length > 0) {
+        let baselineScreenshotMeta: Record<string, unknown> | undefined;
+        if (scanResult.baselineScreenshotBuffer) {
+          const baseBuf = scanResult.baselineScreenshotBuffer;
+          delete scanResult.baselineScreenshotBuffer;
+          const baseUpload = await uploadAssessmentStageScreenshot({
+            userId: params.userId,
+            assessmentId: params.assessmentId,
+            stage: 'original_assessment',
+            filename: 'original_assessment.jpg',
+            buffer: baseBuf,
+            pageUrl: scanResult.pageUrl,
+            dbClient: db,
+          });
+          if (baseUpload.meta) {
+            baselineScreenshotMeta = baseUpload.meta as unknown as Record<string, unknown>;
+          }
+        }
+        if (baselineScreenshotMeta) {
+          scanCoveragePayload.baselineScreenshot = baselineScreenshotMeta;
+        }
+
+        if (issuesToPersist.length > 0) {
+          await uploadIssueScreenshotsToStorage({
+            userId: params.userId,
+            assessmentId: params.assessmentId,
+            issues: issuesToPersist,
+            stage: 'issue_highlighted',
+            dbClient: db,
+          });
           const { data: issueRows, error: issueErr } = await db
             .from('issues')
             .insert(
-              scanResult.issues.map((issue) => ({
+              issuesToPersist.map((issue) => ({
                 assessment_id: params.assessmentId,
                 project_id: params.projectId,
                 user_id: params.userId,
@@ -156,12 +267,23 @@ export async function executeAssessmentJob(params: {
               : `, AI insight generation failed (${lastGeminiError ?? 'unavailable'})`
             : '';
 
+        const keyboardAuditStatus = computeKeyboardAuditStatus({
+          requested: params.includeKeyboardAudit !== false,
+          isGenuinelyRendered: true,
+          keyboardAudit,
+        });
+
         await db.from('activity_events').insert({
           user_id: params.userId,
           project_id: params.projectId,
           event_type: 'assessment',
-          summary: `Completed WCAG ${params.wcagLevel} scan of ${scanResult.pageUrl}: ${scanResult.issues.length} finding(s) recorded${insightSuffix}`,
-          metadata: { assessmentId: params.assessmentId },
+          summary: `Completed WCAG ${params.wcagLevel} scan of ${scanResult.pageUrl}: ${issuesToPersist.length} finding(s) recorded across ${String(scanCoveragePayload.pagesScanned ?? 1)} page(s)${insightSuffix}`,
+          metadata: {
+            assessmentId: params.assessmentId,
+            scanCoverage: scanCoveragePayload,
+            keyboardAudit: keyboardAudit ?? null,
+            keyboardAuditStatus,
+          },
         });
         console.log(
           `[assessment:${params.assessmentId}] job_completed durationMs=${Date.now() - jobStartedAt} issues=${scanResult.issues.length} ${formatMemoryForLog()}`,

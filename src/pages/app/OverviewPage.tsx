@@ -174,11 +174,44 @@ export function OverviewPage() {
             <CardContent>
               {overview.status === 'loading' ? (
                 <Skeleton className="h-40 w-full" />
+              ) : overview.data?.trends && overview.data.trends.length > 0 ? (
+                <div className="space-y-3">
+                  {overview.data.trends.slice(-8).map((point) => {
+                    const maxVal = Math.max(
+                      1,
+                      ...overview.data!.trends!.map((t) => t.issueCount),
+                    );
+                    const pct = Math.max(6, Math.round((point.issueCount / maxVal) * 100));
+                    return (
+                      <div key={point.assessmentId} className="space-y-1 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <Link
+                            to={`/app/issues?projectId=${encodeURIComponent(point.projectId)}&assessmentId=${encodeURIComponent(point.assessmentId)}`}
+                            onClick={() => setWorkspaceContext(point.projectId, point.assessmentId)}
+                            className="truncate font-medium text-slate-200 hover:text-indigo-300"
+                          >
+                            {point.projectName} · {point.targetLabel}
+                          </Link>
+                          <span className="shrink-0 font-mono text-[11px] text-slate-400">
+                            {point.issueCount} total ({point.criticalCount} critical) ·{' '}
+                            {formatRelativeTimestamp(point.date)}
+                          </span>
+                        </div>
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-900">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-sky-400 transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               ) : (
                 <EmptyState
                   icon={TrendingUp}
                   title="No trend data available yet"
-                  description="Trends appear after at least two completed assessments exist for a project in Supabase."
+                  description="Trends appear after completed assessments exist in Supabase."
                 />
               )}
             </CardContent>

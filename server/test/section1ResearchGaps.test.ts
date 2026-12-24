@@ -531,6 +531,41 @@ describe('Section 1 Research Gap Enhancements', () => {
     });
     assert(hydratedDataUrl && hydratedDataUrl.startsWith('data:image/jpeg;base64,'));
 
+    // Regression: accept 112 KB JPEG under 200 KB cap and reject > 200 KB JPEG
+    const accepted112KbIssue = {
+      selector: '#dense-table',
+      pageUrl: 'https://example.org/dense',
+      evidence: {} as Record<string, unknown>,
+      _pendingScreenshotBuffer: Buffer.alloc(112_000, 0xab),
+    };
+    const rejectedOver200KbIssue = {
+      selector: '#oversized-canvas',
+      pageUrl: 'https://example.org/huge',
+      evidence: {} as Record<string, unknown>,
+      _pendingScreenshotBuffer: Buffer.alloc(205_000, 0xcd),
+    };
+    const boundaryRes = await uploadIssueScreenshotsToStorage({
+      userId: 'user-1',
+      assessmentId: 'assess-2',
+      issues: [accepted112KbIssue, rejectedOver200KbIssue],
+      stage: 'issue_highlighted',
+      dbClient: fakeDb,
+    });
+    assert.equal(boundaryRes.uploadedCount, 1);
+    assert.equal(boundaryRes.failedCount, 0);
+    assert.equal(
+      (accepted112KbIssue.evidence as { screenshot?: { byteSize: number } }).screenshot?.byteSize,
+      112_000,
+    );
+    assert.equal(
+      (rejectedOver200KbIssue.evidence as { screenshot?: unknown }).screenshot,
+      undefined,
+    );
+    assert(
+      typeof (rejectedOver200KbIssue.evidence as { screenshotReason?: string }).screenshotReason === 'string' &&
+        (rejectedOver200KbIssue.evidence as { screenshotReason?: string }).screenshotReason!.includes('200000'),
+    );
+
     // Priority 9: unverified criterion fallback must never fabricate "Clause 9.x"
     const unverified = mapWcagToIndianStandards('2.5.8');
     assert.equal(unverified.isExactClauseVerified, false);

@@ -8,7 +8,7 @@ export const SCREENSHOT_LIMITS = {
   maxWidth: 1440,
   maxHeight: 900,
   jpegQuality: 55,
-  maxBytes: 75_000,
+  maxBytes: 200_000,
 } as const;
 
 export type ScreenshotStage =
@@ -205,7 +205,7 @@ export async function resolveScreenshotDataUrlForReport(params: {
         .download(ev.screenshot.storagePath);
       if (!error && data) {
         const bytes = Buffer.from(await data.arrayBuffer());
-        if (bytes.byteLength > 0 && bytes.byteLength <= 150_000) {
+        if (bytes.byteLength > 0 && bytes.byteLength <= SCREENSHOT_LIMITS.maxBytes) {
           return `data:image/jpeg;base64,${bytes.toString('base64')}`;
         }
       }
